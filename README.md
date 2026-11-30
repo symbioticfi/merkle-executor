@@ -75,9 +75,11 @@ The sender estimates gas, applies bounded EIP-1559 fees and checks a fresh
 sending-endpoint balance against the final maximum gas cost before signing.
 The sending endpoint must serve `eth_getBalance`; invalid, unavailable or
 insufficient funding leaves no signed transaction or active nonce ownership.
-Send mode checks for access-list gas savings. Optional `chain.bundleRelayUrls`
-target the next block, with `chain.bundleAuthKeyEnv` naming the separate
-authentication key when required.
+Send mode checks for access-list gas savings. On Ethereum mainnet, it sends
+next-block bundles through the SDK's built-in builder network alongside the
+configured write RPC. Set `chain.bundleRelayUrls` to use an explicit list
+or `[]` to disable bundle delivery. `chain.bundleAuthKeyEnv` can supply a
+persistent authentication identity separate from the transaction signer.
 Each solver process configures its own signer. Both services reuse the SDK
 transaction lifecycle for nonce admission, fees, signing and receipts. Solver
 orchestration and providers select existing orders or claims. Signed recipe work stays owned in RAM until canonical confirmation.

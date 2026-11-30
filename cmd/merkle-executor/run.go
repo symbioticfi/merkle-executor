@@ -256,10 +256,10 @@ func newKeeper(env *environment) (*keeper.Keeper, *transaction.Manager, error) {
 		relays := env.cfg.Chain.BundleRelayURLs
 		authEnv := env.cfg.Chain.BundleAuthKeyEnv
 		authKey := os.Getenv(authEnv)
-		if len(relays) != 0 && authEnv != "" && authKey == "" {
+		if (len(relays) != 0 || relays == nil && env.cfg.Chain.ChainID == 1) && authEnv != "" && authKey == "" {
 			return nil, nil, errors.Errorf("bundle authentication key %s is empty", authEnv)
 		}
-		txConfig.BroadcastBundleGroup, err = transaction.NewBundleGroupBroadcaster(relays, authKey)
+		txConfig.BundleRouter, err = transaction.NewBundleRouter(env.cfg.Chain.ChainID, relays, authKey)
 		if err != nil {
 			return nil, nil, err
 		}
