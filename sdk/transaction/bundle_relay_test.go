@@ -89,12 +89,12 @@ func TestBuilderRoutesReceiveIdenticalSignedBytes(t *testing.T) {
 	})
 	relay := httptest.NewServer(handler)
 	defer relay.Close()
-	send, err := NewBundleGroupBroadcaster([]string{relay.URL + "/a", relay.URL + "/b"}, hexutil.Encode(crypto.FromECDSA(key)))
+	router, err := NewBundleRouter(1, []string{relay.URL + "/a", relay.URL + "/b"}, hexutil.Encode(crypto.FromECDSA(key)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	err = send(ctx, txs, target)
+	err = router.Broadcast(ctx, txs, target)
 	cancel()
 	close(releaseSlow)
 	if err != nil {

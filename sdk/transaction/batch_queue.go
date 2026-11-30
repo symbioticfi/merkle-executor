@@ -8,20 +8,6 @@ import (
 	"github.com/go-errors/errors"
 )
 
-// SendPrepared reserves the signer's lane before calling prepare. SubmitBy
-// bounds initial signing and broadcast; Request.Deadline bounds confirmation.
-// A non-nil error means the request was not handed to the transaction worker.
-func (m *Manager) SendPrepared(ctx context.Context, prepare func(context.Context) (Request, time.Time, error)) (<-chan Result, error) {
-	results, err := m.SendPreparedGroup(ctx, func(ctx context.Context) ([]Request, time.Time, error) {
-		req, cutoff, err := prepare(ctx)
-		return []Request{req}, cutoff, err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return results[0], nil
-}
-
 // SendPreparedGroup reserves one signing lane for independent ordered requests.
 // Multiple requests require a submission cutoff and individual confirmation
 // deadlines. Results are returned in request order with individual receipts.
@@ -118,12 +104,9 @@ func (m *Manager) waitForAttemptCapacity(ctx context.Context) error {
 type BatchWindow[I, P any] struct {
 	SubmitBy time.Time
 	BatchBy  time.Time
-	// SeparateTransactions lets individually buildable, independent jobs use
-	// separate consecutive nonces when they cannot share one call.
-	SeparateTransactions bool
-	Prepare              func(context.Context, I) (P, error)
-	Build                func(context.Context, []P) (Request, error)
-	Release              func(P)
+	Prepare  func(context.Context, I) (P, error)
+	Build    func(context.Context, []P) (Request, error)
+	Release  func(P)
 }
 
 // BatchResult carries the member's prepared value and the shared transaction outcome.
@@ -219,7 +202,6 @@ func (q *BatchQueue[I, P]) sendBatch(ctx context.Context, deferred *[]*batchJob[
 	admission, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(first.ctx, cancel)
-	defer stop()
 
 	var window BatchWindow[I, P]
 	var txs []batchTx[I, P]
@@ -333,7 +315,7 @@ func placeBatchMember[I, P any](ctx context.Context, window BatchWindow[I, P], t
 			return i, batchTx[I, P]{request: req, jobs: append(tx.jobs, job), values: values}, nil
 		}
 	}
-	if window.SeparateTransactions && len(txs) < maxSameBlockTransactions && ctx.Err() == nil {
+	if len(txs) < maxSameBlockTransactions && ctx.Err() == nil {
 		values := []P{value}
 		req, err := window.Build(ctx, values)
 		return len(txs), batchTx[I, P]{request: req, jobs: []*batchJob[I, P]{job}, values: values}, err

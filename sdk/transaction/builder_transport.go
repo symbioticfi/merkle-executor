@@ -31,10 +31,9 @@ type builderResponse struct {
 }
 
 type builderReply struct {
-	status   int
-	rpc      builderResponse
-	retryAt  time.Time
-	received bool
+	status  int
+	rpc     builderResponse
+	retryAt time.Time
 }
 
 // Warm refreshes idle connections and region rankings without blocking the
@@ -156,12 +155,7 @@ func (r *BundleRouter) regionOrder(route builderRoute) ([]string, time.Duration)
 
 func (r *BundleRouter) sendToBuilder(ctx context.Context, submission bundleSubmission) bool {
 	nullACK := len(submission.payload.Transactions) == 0 && (submission.route.name == "aqua" || submission.route.name == "eureka" || submission.route.name == "debuilder")
-	body, err := json.Marshal(struct {
-		JSONRPC string         `json:"jsonrpc"`
-		Method  string         `json:"method"`
-		ID      int            `json:"id"`
-		Params  [1]relayBundle `json:"params"`
-	}{"2.0", "eth_sendBundle", 1, [1]relayBundle{submission.payload}})
+	body, err := rpcPayload("eth_sendBundle", [1]relayBundle{submission.payload})
 	if err != nil {
 		return false
 	}
@@ -258,7 +252,7 @@ func (r *BundleRouter) post(ctx context.Context, endpoint, auth string, body []b
 		return builderReply{}
 	}
 	defer resp.Body.Close()
-	reply := builderReply{status: resp.StatusCode, received: true}
+	reply := builderReply{status: resp.StatusCode}
 	// Read through EOF for keep-alives without buffering an unbounded response.
 	response, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err == nil && json.Unmarshal(response, &reply.rpc) != nil {
@@ -321,7 +315,7 @@ func (r builderReply) backoff(eureka bool) time.Duration {
 	if r.status == http.StatusTooManyRequests || eureka && bytes.Equal(r.rpc.ID, []byte("null")) && bytes.Equal(r.rpc.Result, []byte("null")) {
 		return time.Second
 	}
-	if !r.received || r.status == http.StatusRequestTimeout || r.status >= 500 || r.status == http.StatusOK && r.rpc.Error == nil && len(r.rpc.Result) == 0 {
+	if r.status == 0 || r.status == http.StatusRequestTimeout || r.status >= 500 || r.status == http.StatusOK && r.rpc.Error == nil && len(r.rpc.Result) == 0 {
 		return 150 * time.Millisecond
 	}
 	return 0

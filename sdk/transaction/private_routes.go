@@ -2,7 +2,6 @@ package transaction
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
@@ -29,12 +28,7 @@ func (r *BundleRouter) privateSubmissions(raw string, lastBlock uint64) []func(c
 }
 
 func (r *BundleRouter) sendPrivate(ctx context.Context, endpoint, method string, params any, authenticate bool) bool {
-	body, err := json.Marshal(struct {
-		JSONRPC string `json:"jsonrpc"`
-		Method  string `json:"method"`
-		ID      int    `json:"id"`
-		Params  any    `json:"params"`
-	}{"2.0", method, 1, params})
+	body, err := rpcPayload(method, params)
 	if err != nil {
 		return false
 	}
