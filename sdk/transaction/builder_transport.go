@@ -116,25 +116,42 @@ func (r *BundleRouter) regionOrder(route builderRoute) ([]string, time.Duration)
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	defaultRTT := r.medianLatency(endpoints[0], now)
-	if defaultRTT == 0 && route.name == "titan" && len(endpoints) > 2 {
-		endpoints[0], endpoints[1], endpoints[2] = endpoints[1], endpoints[2], endpoints[0]
-		return endpoints, 0
-	}
-	if defaultRTT == 0 {
-		return endpoints, delay
-	}
-	best, bestRTT := 0, defaultRTT
-	for i, endpoint := range endpoints[1:] {
-		if d := r.medianLatency(endpoint, now); d > 0 && d < bestRTT {
-			best, bestRTT = i+1, d
+	global := endpoints[0]
+	globalRTT := r.medianLatency(global, now)
+	regions := endpoints[1:]
+	latency := make(map[string]time.Duration, len(regions))
+	for _, endpoint := range regions {
+		if elapsed := r.medianLatency(endpoint, now); elapsed > 0 {
+			latency[endpoint] = elapsed
 		}
 	}
-	if defaultRTT-bestRTT >= 10*time.Millisecond && defaultRTT-bestRTT >= defaultRTT/20 {
-		endpoints[0], endpoints[best] = endpoints[best], endpoints[0]
-		defaultRTT = bestRTT
+	slices.SortStableFunc(regions, func(a, b string) int {
+		x, y := latency[a], latency[b]
+		switch {
+		case x == y:
+			return 0
+		case x != 0 && (y == 0 || x < y):
+			return -1
+		default:
+			return 1
+		}
+	})
+	if route.name == "titan" {
+		// Titan's geo endpoint resolves to an existing region. Race two distinct
+		// regions for the final bundle, using EU and Asia-Pacific at cold start.
+		return append(regions, global), 0
 	}
-	return endpoints, max(150*time.Millisecond, min(750*time.Millisecond, 2*defaultRTT))
+	fastest := latency[regions[0]]
+	if fastest == 0 || globalRTT == 0 {
+		return endpoints, delay
+	}
+	if tolerance := max(10*time.Millisecond, globalRTT/20); fastest <= globalRTT-tolerance ||
+		len(regions) > 1 && latency[regions[1]] != 0 && fastest <= globalRTT+tolerance {
+		endpoints = append(regions, global)
+		globalRTT = fastest
+	}
+	return endpoints, max(150*time.Millisecond, min(750*time.Millisecond, 2*globalRTT))
+
 }
 
 func (r *BundleRouter) sendToBuilder(ctx context.Context, submission bundleSubmission) bool {
@@ -167,7 +184,7 @@ func (r *BundleRouter) sendToBuilder(ctx context.Context, submission bundleSubmi
 	}
 	send(endpoints[0])
 	next, pending := 1, 1
-	timer := time.NewTimer(hedgeDelay)
+	timer := time.NewTimer(max(hedgeDelay, 150*time.Millisecond))
 	defer timer.Stop()
 	advance := func() {
 		if next < len(endpoints) {
@@ -176,6 +193,9 @@ func (r *BundleRouter) sendToBuilder(ctx context.Context, submission bundleSubmi
 			next++
 			timer.Reset(max(hedgeDelay, 150*time.Millisecond))
 		}
+	}
+	if hedgeDelay == 0 {
+		advance()
 	}
 	for pending != 0 {
 		select {
