@@ -18,17 +18,26 @@ func (fundedForOne) TransactionSenderBalanceAt(context.Context, common.Address, 
 	return big.NewInt(1_300_000_000_000_000), nil
 }
 
+func testPreparedPair(t *testing.T, m *Manager, cutoff, deadline time.Time) []<-chan Result {
+	t.Helper()
+	results, err := m.SendPreparedGroup(t.Context(), func(context.Context) ([]Request, time.Time, error) {
+		return []Request{
+			{To: common.Address{1}, Deadline: deadline, ConfirmAtInclusion: true},
+			{To: common.Address{2}, Deadline: deadline, ConfirmAtInclusion: true},
+		}, cutoff, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return results
+}
+
 func TestPreparedGroupRequiresCombinedFunding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		chain := newPracticalChain()
 		manager := practicalManagerConfig(t, fundedForOne{chain}, practicalSigning(t, "1"), Config{MaxFeeGwei: 100})
-		results, err := manager.SendPreparedGroup(t.Context(), func(context.Context) ([]Request, time.Time, error) {
-			deadline := time.Now().Add(12 * time.Second)
-			return []Request{{To: common.Address{1}, Deadline: deadline}, {To: common.Address{2}, Deadline: deadline}}, deadline, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		deadline := time.Now().Add(12 * time.Second)
+		results := testPreparedPair(t, manager, deadline, deadline)
 		for _, result := range results {
 			if got := <-result; got.Err == nil || !strings.Contains(got.Err.Error(), "insufficient transaction funding") || got.Uncertain() {
 				t.Fatalf("unfunded group reached signing: %+v", got)
@@ -54,15 +63,7 @@ func TestPreparedGroupUsesConsecutiveNoncesAndIndividualReceipts(t *testing.T) {
 		chain := newPracticalChain()
 		manager := practicalManager(t, chain, practicalSigning(t, "1"), 1)
 		slot := time.Now().Add(12 * time.Second)
-		results, err := manager.SendPreparedGroup(t.Context(), func(context.Context) ([]Request, time.Time, error) {
-			return []Request{
-				{To: common.Address{1}, Deadline: slot.Add(5 * time.Second), ConfirmAtInclusion: true},
-				{To: common.Address{2}, Deadline: slot.Add(5 * time.Second), ConfirmAtInclusion: true},
-			}, slot, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		results := testPreparedPair(t, manager, slot, slot.Add(5*time.Second))
 		first := practicalAttempt(t, chain, 1)
 		second := practicalAttempt(t, chain, 2)
 		if first.Hash() == second.Hash() || first.Nonce()+1 != second.Nonce() {
@@ -96,13 +97,8 @@ func TestPreparedGroupExpiryRetainsBothNonces(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		chain := newPracticalChain()
 		manager := practicalManager(t, chain, practicalSigning(t, "1"), 0)
-		results, err := manager.SendPreparedGroup(t.Context(), func(context.Context) ([]Request, time.Time, error) {
-			deadline := time.Now().Add(2 * time.Second)
-			return []Request{{To: common.Address{1}, Deadline: deadline}, {To: common.Address{2}, Deadline: deadline}}, deadline, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		deadline := time.Now().Add(2 * time.Second)
+		results := testPreparedPair(t, manager, deadline, deadline)
 		original := practicalAttempt(t, chain, 1)
 		tail := practicalAttempt(t, chain, 2)
 		for i, hash := range []common.Hash{original.Hash(), tail.Hash()} {

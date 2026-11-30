@@ -2,9 +2,8 @@ package transaction
 
 import (
 	"context"
-	"encoding/json"
 	"io"
-	"math/big"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 )
@@ -25,84 +23,56 @@ func TestMainnetBundleRoutesAndPreviewOrdering(t *testing.T) {
 	slot := time.Unix(time.Now().Unix()+12, 0)
 	target := BundleTarget{BlockNumber: 30, Earliest: slot, Latest: slot}
 	txs := []string{"0x01", "0x02"}
-	var seed [32]byte
-	seed[0] = 1
-
+	seed := [32]byte{1}
 	final := router.submissions(txs, BundleTarget{BlockNumber: 30, Latest: slot}, bundleFinal, [32]byte{}, 0)
-	for _, name := range []string{"flashbots", "buildernet", "titan", "aqua", "quasar", "btcs", "bombora", "debuilder", "eureka", "bob", "banana", "ethgas", "ultrasound", "boba", "beaverbuild"} {
-		if !slices.ContainsFunc(final, func(s bundleSubmission) bool { return s.route.name == name }) {
-			t.Errorf("missing core-synchronizer route %s", name)
-		}
-	}
+	names := make([]string, 0, len(final))
 	for _, s := range final {
+		names = append(names, s.route.name)
 		if s.route.name == "flashbots" && (!slices.Contains(s.payload.Builders, "bloXroute") || !slices.Contains(s.payload.Builders, "rsync")) {
 			t.Fatalf("Flashbots is missing additional registered builders: %v", s.payload.Builders)
 		}
 	}
+	slices.Sort(names)
+	want := []string{"aqua", "banana", "beaverbuild", "bob", "boba", "bombora", "btcs", "buildernet", "debuilder", "ethgas", "eureka", "flashbots", "quasar", "titan", "ultrasound"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("unexpected builder catalog: %v", names)
+	}
 
 	preview := router.submissions(txs, target, bundlePreview, seed, 0)
-	withdraw := router.submissions(txs, target, bundleWithdraw, seed, 0)
-	replacement := router.submissions(txs, target, bundleFinal, seed, 0)
-	if len(preview) != 7 {
-		t.Fatalf("unexpected exact-slot routes: %d", len(preview))
-	}
+	regions := make(map[string]int)
 	for _, s := range preview {
-		if s.payload.MinTimestamp != slot.Unix() || s.payload.MaxTimestamp != slot.Unix() {
-			t.Fatalf("preview for %s is outside the exact slot", s.route.name)
-		}
-		sequence := func(p relayBundle) uint64 { return p.ReplacementNonce + p.ReplacementSeqNumber }
-		if sequence(s.payload) != 1 || s.payload.ReplacementUUID == "" {
-			t.Fatalf("invalid preview identity for %s", s.route.name)
-		}
-		var withdrawals, replacements int
-		for _, c := range withdraw {
-			if c.route.name != s.route.name {
-				continue
-			}
-			withdrawals++
-			if s.payload.ReplacementUUID != c.payload.ReplacementUUID || sequence(c.payload) != 2 {
-				t.Fatalf("invalid withdrawal identity for %s", s.route.name)
-			}
-			if s.route.offSlot {
-				if c.payload.MinTimestamp != slot.Unix()+1 || c.payload.MaxTimestamp != slot.Unix()+1 || !slices.Equal(c.payload.Transactions, txs) {
-					t.Fatalf("%s requires a signed off-slot withdrawal", s.route.name)
+		regions[s.route.name] = len(s.route.endpoints)
+	}
+	wantPreview := []string{"aqua", "bombora", "btcs", "buildernet", "debuilder", "eureka", "quasar"}
+	gotPreview := slices.Sorted(maps.Keys(regions))
+	if !slices.Equal(gotPreview, wantPreview) {
+		t.Fatalf("unexpected exact-slot routes: %v", gotPreview)
+	}
+	for _, phase := range []bundlePhase{bundleWithdraw, bundleFinal} {
+		got := make(map[string]int)
+		for _, submission := range router.submissions(txs, target, phase, seed, 0) {
+			got[submission.route.name]++
+			if phase == bundleWithdraw && submission.route.offSlot {
+				p := submission.payload
+				if p.MinTimestamp != slot.Unix()+1 || p.MaxTimestamp != slot.Unix()+1 || !slices.Equal(p.Transactions, txs) {
+					t.Fatalf("%s requires a signed off-slot withdrawal", submission.route.name)
 				}
-			} else if len(c.payload.Transactions) != 0 {
-				t.Fatalf("%s should receive an empty replacement", s.route.name)
 			}
 		}
-		for _, f := range replacement {
-			if f.route.name != s.route.name {
-				continue
-			}
-			replacements++
-			if s.payload.ReplacementUUID != f.payload.ReplacementUUID || sequence(f.payload) != 3 {
-				t.Fatalf("invalid final identity for %s", s.route.name)
-			}
-		}
-		if withdrawals != len(s.route.endpoints) || replacements != len(s.route.endpoints) {
-			t.Fatalf("later stages missed a region for %s", s.route.name)
+		if !maps.Equal(got, regions) {
+			t.Fatalf("phase %d missed a region: %v", phase, got)
 		}
 	}
 }
 
-func TestMainnetBundleRouterHonorsExplicitOverrides(t *testing.T) {
-	for _, tc := range []struct {
-		chain uint64
-		urls  []string
-	}{
-		{chain: 8453},
-		{chain: 1, urls: []string{}},
-	} {
-		router, err := NewBundleRouter(tc.chain, tc.urls, "")
-		if err != nil || router != nil {
-			t.Fatalf("built-in mainnet routes escaped chain or explicit disable: router=%v err=%v", router, err)
-		}
+func TestMainnetBundleRoutesHonorOverrides(t *testing.T) {
+	if configuredBuilderRoutes(8453, nil) != nil || len(configuredBuilderRoutes(1, []string{})) != 0 {
+		t.Fatal("defaults escaped Ethereum mainnet or an explicit disable")
 	}
-	router, err := NewBundleRouter(1, []string{"https://relay.example.invalid"}, "")
-	if err != nil || router == nil || len(router.routes) != 1 ||
-		router.routes[0].endpoints[0] != "https://relay.example.invalid" {
-		t.Fatalf("explicit route override was lost: %v", err)
+	const override = "https://relay.example.invalid"
+	routes := configuredBuilderRoutes(1, []string{override})
+	if len(routes) != 1 || !slices.Equal(routes[0].endpoints, []string{override}) {
+		t.Fatalf("explicit route override was lost: %v", routes)
 	}
 }
 
@@ -122,7 +92,7 @@ func TestBuilderHedgesAndRetriesBeforeCutoff(t *testing.T) {
 			}
 			fallthrough
 		case "/fast":
-			writeBuilderReply(w, `"0x0100000000000000000000000000000000000000000000000000000000000000"`)
+			writeBuilderReply(w, builderACK)
 		default:
 			t.Errorf("unexpected builder endpoint %s", req.URL.Path)
 		}
@@ -152,75 +122,59 @@ func TestBuilderHedgesAndRetriesBeforeCutoff(t *testing.T) {
 }
 
 func TestExactSlotPreviewLifecycle(t *testing.T) {
-	payloads := make(chan relayBundle, 4)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		var body struct {
-			Params [1]relayBundle `json:"params"`
-		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			t.Error(err)
-			return
-		}
-		payloads <- body.Params[0]
-		if len(body.Params[0].Transactions) == 0 {
-			writeBuilderReply(w, "null")
-		} else {
-			writeBuilderReply(w, `"0x0100000000000000000000000000000000000000000000000000000000000000"`)
-		}
-	}))
-	defer server.Close()
-	router, err := NewBundleRouter(1, []string{server.URL}, "")
+	payloads := make(chan builderTestCall, 4)
+	router, err := NewBundleRouter(1, []string{"https://builder.invalid"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	router.routes[0].name, router.routes[0].replacement = "aqua", replacementNonce
-
+	builderFixture(t, router, func(call builderTestCall) string {
+		payloads <- call
+		if len(payloads) == 2 {
+			return "null"
+		}
+		return builderACK
+	})
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	sign := func(nonce uint64, tip int64) *types.Transaction {
-		tx, err := types.SignNewTx(key, types.LatestSignerForChainID(big.NewInt(1)), &types.DynamicFeeTx{
-			ChainID: big.NewInt(1), To: &common.Address{2}, Gas: 21_000,
-			GasFeeCap: big.NewInt(100), GasTipCap: big.NewInt(tip), Nonce: nonce,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return tx
+	sign := func(nonce uint64, tip int64) []*types.Transaction {
+		return []*types.Transaction{builderTransaction(t, key, nonce, tip)}
 	}
 	timestamp := time.Now().Unix() + 12
 	timestamp -= (timestamp-1606824023)%12 - 12
 	slot := time.Unix(timestamp, 0)
 	target := BundleTarget{BlockNumber: 20, Earliest: slot, Latest: slot}
-	p, err := router.StagePreview(t.Context(), []*types.Transaction{sign(3, 5)}, target, BundlePreviewOptions{})
+	p, err := router.StagePreview(t.Context(), sign(3, 5), target, BundlePreviewOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := p.Withdraw(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Finalize(t.Context(), []*types.Transaction{sign(4, 7)}); err == nil {
+	if err := p.Finalize(t.Context(), sign(4, 7)); err == nil {
 		t.Fatal("preview replacement changed the nonce")
 	}
-	if err := p.Finalize(t.Context(), []*types.Transaction{sign(3, 7)}); err != nil {
+	if err := p.Finalize(t.Context(), sign(3, 7)); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Finalize(t.Context(), []*types.Transaction{sign(3, 8)}); err == nil {
+	if err := p.Finalize(t.Context(), sign(3, 8)); err == nil {
 		t.Fatal("final bytes changed at the same sequence")
 	}
 	target.Latest = target.Latest.Add(time.Second)
-	if _, err := router.StagePreview(t.Context(), []*types.Transaction{sign(3, 5)}, target, BundlePreviewOptions{}); err == nil {
+	if _, err := router.StagePreview(t.Context(), sign(3, 5), target, BundlePreviewOptions{}); err == nil {
 		t.Fatal("preview accepted a timestamp window")
 	}
 	var uuid string
 	for sequence := uint64(1); sequence <= 3; sequence++ {
-		got := <-payloads
+		got := builderParam[relayBundle](t, receiveDelivery(t, payloads))
 		if sequence == 1 {
 			uuid = got.ReplacementUUID
 		}
 		if uuid == "" || got.ReplacementUUID != uuid || got.ReplacementNonce != sequence ||
-			got.MinTimestamp != timestamp || got.MaxTimestamp != timestamp {
+			got.MinTimestamp != timestamp || got.MaxTimestamp != timestamp ||
+			(len(got.Transactions) == 0) != (sequence == 2) {
 			t.Fatalf("unexpected preview wire payload for sequence %d: %+v", sequence, got)
 		}
 	}

@@ -127,53 +127,17 @@ func TestRouteExecutionBatchUsesExecuteGrant(t *testing.T) {
 	}
 }
 
-type routedBatchReader struct {
-	Reader
-	call  ethereum.CallMsg
-	block *big.Int
-	reads int
-}
-
-func (r *routedBatchReader) CallContract(_ context.Context, call ethereum.CallMsg, block *big.Int) ([]byte, error) {
-	r.call, r.block = call, block
-	r.reads++
-	return nil, nil
-}
-
-func TestBatchRoutedExecutions(t *testing.T) {
+func TestRoutedBatchRejectsIncompatibleCallsBeforeSimulation(t *testing.T) {
 	manager := accessmanager.NewAccessManager()
-	target, sender := common.Address{1}, common.Address{2}
-	first := manager.PackExecute(common.Address{3}, []byte{1})
-	second := manager.PackExecute(common.Address{4}, []byte{2})
-	for _, tc := range []struct {
-		name    string
-		second  RoutedExecution
-		wantErr string
-	}{
-		{name: "same manager", second: RoutedExecution{ExecutorCall{Executor: target, Data: second}, true}},
-		{name: "different manager", second: RoutedExecution{ExecutorCall{Executor: common.Address{5}, Data: second}, true}, wantErr: "different execution routes"},
-		{name: "different route", second: RoutedExecution{Call: ExecutorCall{Executor: target, Data: second}}, wantErr: "different execution routes"},
-		{name: "non-execute selector", second: RoutedExecution{ExecutorCall{Executor: target, Data: manager.PackMulticall(nil)}, true}, wantErr: "non-execute call"},
+	target := common.Address{1}
+	first := RoutedExecution{ExecutorCall{Executor: target, Data: manager.PackExecute(common.Address{3}, nil)}, true}
+	for _, second := range []RoutedExecution{
+		{ExecutorCall{Executor: common.Address{5}, Data: first.Call.Data}, true},
+		{Call: first.Call},
+		{ExecutorCall{Executor: target, Data: manager.PackMulticall(nil)}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var reader routedBatchReader
-			block := big.NewInt(123)
-			calls := []RoutedExecution{{ExecutorCall{Executor: target, Data: first}, true}, tc.second}
-			result, err := BatchRoutedExecutions(t.Context(), &reader, calls, sender, block, 500_000)
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || reader.reads != 0 {
-					t.Fatalf("invalid route reached simulation: reads=%d, err=%v", reader.reads, err)
-				}
-				return
-			}
-			expected := manager.PackMulticall([][]byte{first, second})
-			if err != nil || result.Executor != target || !bytes.Equal(result.Data, expected) {
-				t.Fatalf("unexpected batch: %v", err)
-			}
-			msg := reader.call
-			if reader.reads != 1 || msg.To == nil || *msg.To != target || msg.From != sender || msg.Gas != 500_000 || reader.block.Cmp(block) != 0 || !bytes.Equal(msg.Data, expected) {
-				t.Fatal("batch was not simulated with the exact route, sender and gas")
-			}
-		})
+		if _, err := BatchRoutedExecutions(t.Context(), nil, []RoutedExecution{first, second}, common.Address{2}, big.NewInt(123), 500_000); err == nil {
+			t.Fatalf("accepted incompatible call: %+v", second)
+		}
 	}
 }

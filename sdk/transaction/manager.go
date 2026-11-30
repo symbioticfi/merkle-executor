@@ -107,7 +107,6 @@ type work struct {
 	errors          chan error
 	signed          bool // Published by closing ready; only the worker writes it.
 	signedHead      uint64
-	readyOnce       sync.Once
 	finished        bool
 	following       []*work // Set by the caller before handoff, consumed by the worker.
 	owned           *pendingNonce
@@ -513,27 +512,28 @@ func (m *Manager) prepare(ctx context.Context, w *work, nonce uint64, floor fees
 	if err := m.invalid(ctx, w); err != nil {
 		return nil, err
 	}
-	fresh, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
-	if err != nil {
-		return nil, protocolio.Failure("recheck mined nonce before signing", err)
-	}
-	if fresh != nonce || fresh < m.nonceFloor {
-		return nil, ErrNonceConsumed
-	}
-	if m.pending == nil {
-		pending, err := m.backend.PendingNonceAt(ctx, m.signer.Address())
-		if err != nil {
-			return nil, protocolio.Failure("recheck pending nonce before signing", err)
-		}
-		if pending != fresh {
-			return nil, errors.New("signer has unknown pending work")
-		}
+	if err := m.recheckNonce(ctx, nonce, m.pending == nil); err != nil {
+		return nil, err
 	}
 	tx, err := m.signPrepared(ctx, w, unsigned)
 	if err == nil {
 		w.signedHead = head
 	}
 	return tx, err
+}
+
+func (m *Manager) recheckNonce(ctx context.Context, nonce uint64, requireIdle bool) error {
+	fresh, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
+	if err != nil {
+		return protocolio.Failure("recheck mined nonce before signing", err)
+	}
+	if fresh != nonce || fresh < m.nonceFloor {
+		return ErrNonceConsumed
+	}
+	if requireIdle {
+		return m.checkPendingNonce(ctx, fresh)
+	}
+	return nil
 }
 
 func (m *Manager) buildUnsigned(ctx context.Context, w *work, nonce uint64, floor fees) (*types.Transaction, uint64, error) {
@@ -586,7 +586,7 @@ func (m *Manager) captureNonce(nonce *pendingNonce, w *work, tx *types.Transacti
 	m.Metrics.signed()
 	if !w.signed {
 		w.signed = true
-		w.readyOnce.Do(func() { close(w.ready) })
+		close(w.ready)
 	}
 	m.log.Info("transaction signed", "hash", tx.Hash().Hex(), "nonce", tx.Nonce(), "label", w.req.Label, "solver", w.req.Solver)
 }
@@ -621,12 +621,13 @@ func (m *Manager) finish(w *work, err error, receipt *types.Receipt) {
 	w.finished = true
 	m.Metrics.finish(w.req, result)
 	w.results <- result
-	w.readyOnce.Do(func() { close(w.ready) })
+	if !w.signed {
+		close(w.ready)
+	}
 	if m.current == w {
 		m.current = nil
 		m.releaseSlot()
-	}
-	if slices.Contains(m.group, w) && !slices.ContainsFunc(m.group, func(member *work) bool { return !member.finished }) {
+	} else if len(m.group) != 0 && !slices.ContainsFunc(m.group, func(member *work) bool { return !member.finished }) {
 		m.group = nil
 		m.releaseSlot()
 	}

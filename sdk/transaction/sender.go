@@ -59,10 +59,7 @@ func (s *Sender) SubmitGroup(ctx context.Context, requests []ExecutionRequest) (
 
 		txs := make([]Request, len(requests))
 		for i, req := range requests {
-			txs[i] = Request{
-				To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name,
-				OptimizeAccessList: true,
-			}
+			txs[i] = s.request(req)
 		}
 		return txs, cutoff, nil
 	})
@@ -103,7 +100,7 @@ func (s *Sender) Submit(ctx context.Context, req ExecutionRequest) error {
 	if s.manager == nil {
 		return errors.New("transaction manager required")
 	}
-	request := Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name, OptimizeAccessList: true}
+	request := s.request(req)
 	if request.Deadline.IsZero() && s.Deadline != nil {
 		request.Deadline = s.Deadline()
 	}
@@ -119,6 +116,9 @@ func (s *Sender) Submit(ctx context.Context, req ExecutionRequest) error {
 		return result.Err
 	}
 	return ctx.Err()
+}
+func (s *Sender) request(req ExecutionRequest) Request {
+	return Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name, OptimizeAccessList: true}
 }
 func (s *Sender) Poll(ctx context.Context) (*ExecutionResult, error) {
 	s.mu.Lock()

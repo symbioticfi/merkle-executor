@@ -23,21 +23,15 @@ plan is discarded without settlement and must be freshly prepared.
 
 ## Deadline-aware batches
 
-`SendPreparedGroup` reserves the signer's lane before calling the host to
-build requests. The group shares an initial submission cutoff. Each request
-has its own confirmation deadline and outcome.
+`BatchQueue` prepares work after the SDK grants the signing lane, grouping
+compatible calls into a multicall and using consecutive nonces for independent
+calls. `recipes.BatchRoutedExecutions` simulates the combined call. Hosts choose
+the window and release excluded, unsigned or reverted preparations.
 
-`BatchQueue` runs on the host lifecycle context. It tries compatible multicalls
-first, then uses consecutive nonces for independently prepared work that needs
-separate transactions. The host chooses the window and supplies `Prepare`,
-`Build` and optional `Release` callbacks. `Release` unwinds excluded, unsigned
-or reverted work. Members of one multicall share its result.
-`recipes.BatchRoutedExecutions` composes and simulates calls on a shared route.
-
-`Sender.SubmitGroup` gives settlement hosts one receipt ticket per execution
-or award. The keeper groups separately simulated envelopes across disjoint
-accounts. The worker checks the combined funding and records every signed nonce
-before broadcast.
+`SendPreparedGroup` shares an initial submission cutoff and tracks each
+request's confirmation deadline. `Sender.SubmitGroup` gives keepers and award
+fillers one ticket per execution. The keeper groups disjoint accounts and the
+worker checks combined funding before signing.
 
 ## Signing and fees
 

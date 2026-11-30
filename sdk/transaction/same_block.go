@@ -26,7 +26,7 @@ func (m *Manager) initialGroup(ctx context.Context, first *work) {
 		// rules for the head and leave the other requests eligible for a new window.
 		for _, w := range members[1:] {
 			w.results <- Result{Err: ErrBusy, NotAdmitted: true}
-			w.readyOnce.Do(func() { close(w.ready) })
+			close(w.ready)
 		}
 		m.current = first
 		m.Metrics.begin(first.req)
@@ -79,8 +79,11 @@ func (m *Manager) prepareGroup(ctx context.Context, members []*work) ([]*types.T
 			}
 		}
 	}
-	first, err := m.groupNonce(ctx)
+	first, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
 	if err != nil {
+		return nil, protocolio.Failure("read mined nonce for transaction group", err)
+	}
+	if err := m.checkPendingNonce(ctx, first); err != nil {
 		return nil, err
 	}
 	if first < m.nonceFloor || math.MaxUint64-first < uint64(len(members)) {
@@ -107,12 +110,8 @@ func (m *Manager) prepareGroup(ctx context.Context, members []*work) ([]*types.T
 	if err := m.checkCost(ctx, cost); err != nil {
 		return nil, err
 	}
-	fresh, err := m.groupNonce(ctx)
-	if err != nil {
+	if err := m.recheckNonce(ctx, first, true); err != nil {
 		return nil, err
-	}
-	if fresh != first {
-		return nil, ErrNonceConsumed
 	}
 	for i, w := range members {
 		if err := m.invalid(ctx, w); err != nil {
@@ -126,19 +125,15 @@ func (m *Manager) prepareGroup(ctx context.Context, members []*work) ([]*types.T
 	return txs, ctx.Err()
 }
 
-func (m *Manager) groupNonce(ctx context.Context) (uint64, error) {
-	mined, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
-	if err != nil {
-		return 0, protocolio.Failure("read mined nonce for transaction group", err)
-	}
+func (m *Manager) checkPendingNonce(ctx context.Context, mined uint64) error {
 	pending, err := m.backend.PendingNonceAt(ctx, m.signer.Address())
 	if err != nil {
-		return 0, protocolio.Failure("read pending nonce for transaction group", err)
+		return protocolio.Failure("read pending nonce before signing", err)
 	}
 	if pending != mined {
-		return 0, errors.New("signer has unknown pending work")
+		return errors.New("signer has unknown pending work")
 	}
-	return mined, nil
+	return nil
 }
 
 func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*types.Transaction) error {
