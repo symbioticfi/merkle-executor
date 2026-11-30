@@ -76,9 +76,12 @@ sending-endpoint balance against the final maximum gas cost before signing.
 The read RPC must serve `eth_getBalance`; invalid, unavailable or
 insufficient funding leaves no signed transaction or active nonce ownership.
 Send mode checks for access-list gas savings. On Ethereum mainnet, it sends
-next-block bundles through the SDK's built-in builder network. Set
-`chain.bundleRelayUrls` to use an explicit list of builder endpoints. `chain.bundleAuthKeyEnv` can supply a
-persistent authentication identity separate from the transaction signer.
+next-block bundles through the SDK's built-in builder network. A fresh standalone
+send without a business deadline or fixed target also gets one attempt through
+Flashbots Protect Fast and MEV Blocker Fast. Flashbots is capped at two eligible
+blocks. MEV Blocker Fast has no block cap field. Set `chain.bundleRelayUrls` to
+use an explicit route list. `chain.bundleAuthKeyEnv` can supply a persistent
+authentication identity separate from the transaction signer.
 Each solver process configures its own signer. Both services reuse the SDK
 transaction lifecycle for nonce admission, fees, signing and receipts. Solver
 orchestration and providers select existing orders or claims. Signed recipe work stays owned in RAM until canonical confirmation.
