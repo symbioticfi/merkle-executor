@@ -47,6 +47,13 @@ the aggregate maximum sender cost and registers each consecutive nonce before
 broadcasting in order, without waiting for an earlier receipt. A revert affects
 only its own transaction.
 
+Settlement hosts use `Sender.SubmitGroup` when each envelope needs a strict
+receipt ticket. Tickets retain signed ownership after the business deadline,
+and each receipt is routed to its own execution or award. The keeper keeps
+its validated multicalls and groups separate envelopes only across independent
+accounts. The shared sender probes for access-list savings and targets the next
+block on any configured bundle relays.
+
 ## Signing and fees
 
 Before each signature, the manager checks the business deadline, optional

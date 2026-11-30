@@ -137,3 +137,44 @@ func TestPreparedGroupExpiryRetainsBothNonces(t *testing.T) {
 		}
 	})
 }
+
+func TestExecutionTicketsTrackEachReceiptPastDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newPracticalChain()
+		manager := practicalManager(t, chain, practicalSigning(t, "1"), 0)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		deadline := time.Now().Add(2 * time.Second)
+		tickets, err := manager.Sender("rfq").SubmitGroup(ctx, []ExecutionRequest{
+			{To: common.Address{1}, Deadline: deadline},
+			{To: common.Address{2}, Deadline: deadline},
+		})
+		if err != nil || len(tickets) != 2 {
+			t.Fatalf("submit group: %v, tickets=%d", err, len(tickets))
+		}
+		first, second := practicalAttempt(t, chain, 1), practicalAttempt(t, chain, 2)
+		time.Sleep(3 * time.Second)
+		chain.mine(first, types.ReceiptStatusFailed, 0)
+		for i, tx := range []*types.Transaction{first, second} {
+			for {
+				result, err := tickets[i].Poll(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result != nil {
+					if result.Hash != tx.Hash() || result.Reverted != (i == 0) {
+						t.Fatalf("wrong ticket result: %+v", result)
+					}
+					break
+				}
+				time.Sleep(time.Second)
+			}
+			if i == 0 {
+				if !tickets[1].Busy() {
+					t.Fatal("settling one ticket released its sibling")
+				}
+				chain.mine(second, types.ReceiptStatusSuccessful, 0)
+			}
+		}
+	})
+}
