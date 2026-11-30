@@ -229,3 +229,37 @@ func TestExactSlotPreviewLifecycle(t *testing.T) {
 func writeBuilderReply(w http.ResponseWriter, result string) {
 	_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":`+result+`}`)
 }
+
+func TestBuilderRegionsRankWarmProbesAndRaceTitan(t *testing.T) {
+	router, err := NewBundleRouter(1, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range router.routes {
+		if route.name != "titan" && route.name != "buildernet" {
+			continue
+		}
+		if route.name == "titan" {
+			cold, delay := router.regionOrder(route)
+			if cold[0] != route.endpoints[1] || cold[1] != route.endpoints[2] || delay != 0 {
+				t.Fatalf("cold Titan should immediately try EU and AP: %v, %v", cold, delay)
+			}
+		}
+		now := time.Now()
+		for i, milliseconds := range []int{90, 180, 120, 65} {
+			for range 3 {
+				router.samples[route.endpoints[i]] = append(router.samples[route.endpoints[i]], routeSample{
+					at: now, elapsed: time.Duration(milliseconds) * time.Millisecond,
+				})
+			}
+		}
+		ranked, delay := router.regionOrder(route)
+		wantDelay := 150 * time.Millisecond
+		if route.name == "titan" {
+			wantDelay = 0
+		}
+		if ranked[0] != route.endpoints[3] || ranked[1] != route.endpoints[2] || delay != wantDelay {
+			t.Fatalf("unexpected warm %s route: %v, %v", route.name, ranked, delay)
+		}
+	}
+}
