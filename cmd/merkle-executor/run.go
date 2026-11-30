@@ -96,7 +96,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	}()
 	chainID := new(big.Int).SetUint64(cfg.Chain.ChainID)
 	startup, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
-	client, err := chain.Dial(startup, cfg.Chain.RPCURL, cfg.Chain.WriteRPCURL, chainID, common.HexToAddress(config.StandardMulticall3))
+	client, err := chain.Dial(startup, cfg.Chain.RPCURL, "", chainID, common.HexToAddress(config.StandardMulticall3))
 	cancel()
 	if err != nil {
 		return nil, err
@@ -262,6 +262,9 @@ func newKeeper(env *environment) (*keeper.Keeper, *transaction.Manager, error) {
 		txConfig.BundleRouter, err = transaction.NewBundleRouter(env.cfg.Chain.ChainID, relays, authKey)
 		if err != nil {
 			return nil, nil, err
+		}
+		if env.cfg.Chain.ChainID == 1 && txConfig.BundleRouter == nil {
+			return nil, nil, errors.New("Ethereum mainnet sending requires a bundle route")
 		}
 		manager, err = transaction.New(env.client, txSigner, env.planner.ChainID, txConfig, env.log)
 		if err != nil {
