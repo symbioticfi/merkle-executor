@@ -10,7 +10,7 @@ import (
 )
 
 // BundleTarget bounds extra private delivery to one block and its eligible timestamps.
-// A zero block number sends over the primary endpoint only.
+// A zero block number uses the next signed-head block when a BundleRouter is configured.
 type BundleTarget struct {
 	BlockNumber uint64
 	Earliest    time.Time
@@ -74,6 +74,33 @@ func (m *Manager) estimateGas(ctx context.Context, req Request, msg ethereum.Cal
 	case <-probe.Done():
 	}
 	return gas, nil, nil
+}
+
+func (m *Manager) bundleGroupBroadcaster() BundleGroupBroadcaster {
+	if m.cfg.BundleRouter != nil {
+		return m.cfg.BundleRouter.Broadcast
+	}
+	return m.cfg.BroadcastBundleGroup
+}
+
+func (m *Manager) warmBundleRoutes(ctx context.Context) {
+	if m.cfg.BundleRouter != nil {
+		m.cfg.BundleRouter.Warm(ctx)
+	}
+}
+
+func (m *Manager) automaticBundleTarget(ctx context.Context, head uint64, deadline time.Time) BundleTarget {
+	if m.cfg.BundleRouter == nil || head+1 == 0 {
+		return BundleTarget{}
+	}
+	cutoff := time.Now().Add(15 * time.Second)
+	if end, ok := ctx.Deadline(); ok {
+		cutoff = minTime(cutoff, end)
+	}
+	if !deadline.IsZero() {
+		cutoff = minTime(cutoff, deadline)
+	}
+	return BundleTarget{BlockNumber: head + 1, Latest: cutoff}
 }
 
 func withRelay(ctx context.Context, target BundleTarget, primary, relay func(context.Context) error) error {

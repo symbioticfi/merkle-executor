@@ -2,12 +2,17 @@ package transaction
 
 import (
 	"context"
+	"encoding/json"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
@@ -68,5 +73,64 @@ func TestBroadcastSendsSameTransactionToBundleAndPrimary(t *testing.T) {
 	}
 	if got := practicalAttempt(t, backend, 1); got.Hash() != tx.Hash() {
 		t.Fatal("primary did not receive the same transaction")
+	}
+}
+
+func TestManagerTargetsNextBlockForSingleAndGroupedExecutions(t *testing.T) {
+	for _, size := range []int{1, 2} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			payloads := make(chan relayBundle, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var rpc struct {
+					Method string         `json:"method"`
+					Params [1]relayBundle `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+					t.Error(err)
+					return
+				}
+				if rpc.Method == "web3_clientVersion" {
+					writeBuilderReply(w, `"mock-builder"`)
+					return
+				}
+				payloads <- rpc.Params[0]
+				writeBuilderReply(w, `"0x0100000000000000000000000000000000000000000000000000000000000000"`)
+			}))
+			defer server.Close()
+			router, err := NewBundleRouter(1, []string{server.URL}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain := newPracticalChain()
+			manager, _ := startAdmissionManager(t, chain, Config{MaxFeeGwei: 100, BundleRouter: router})
+			requests := make([]ExecutionRequest, size)
+			for i := range requests {
+				requests[i].To = common.Address{byte(i + 1)}
+			}
+			sender := manager.Sender("test")
+			if size == 1 {
+				err = sender.Submit(t.Context(), requests[0])
+			} else {
+				_, err = sender.SubmitGroup(t.Context(), requests)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case b := <-payloads:
+				if b.BlockNumber != "0x1" || len(b.Transactions) != size {
+					t.Fatalf("wrong automatic bundle target: %+v", b)
+				}
+				for i, raw := range b.Transactions {
+					tx := practicalAttempt(t, chain, i+1)
+					expected, err := tx.MarshalBinary()
+					if err != nil || raw != hexutil.Encode(expected) {
+						t.Fatalf("primary and builder transaction %d differ: %v", i, err)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Fatal("no automatic bundle")
+			}
+		})
 	}
 }

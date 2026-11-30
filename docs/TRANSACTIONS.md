@@ -76,11 +76,25 @@ estimation. The SDK chain client compares return data, logs and gas use at the
 same canonical head before choosing the access list. Hosts with their own
 backend can delegate to `chain.OptimizeAccessList`.
 
-`transaction.NewBundleGroupBroadcaster` provides fanout to configured bundle
-relays and accepts the authentication key from the host. A request can select a
-single-block bundle target. Requests in a group with a shared target travel in
-one ordered relay bundle alongside the primary RPC sends. Both paths submit
-the same signed bytes, and each canonical receipt determines its own outcome.
+`transaction.NewBundleRouter` supplies the Ethereum mainnet builder catalog.
+It covers the core-synchronizer routes, direct Beaver Build and
+[Flashbots multiplexing](https://docs.flashbots.net/flashbots-auction/advanced/multiplexing)
+across the registered builders. Multiple ingresses are available for BuilderNet,
+Titan, Bombora, Eureka and Ultra Sound. The router warms connections, ranks
+regions using recent round-trip times, hedges slow requests and retries transient
+failures before the cutoff. Every delivery uses the same signed bytes. A separate
+request identity authenticates the bundle and can be generated in memory.
+
+With a router configured, the manager targets the next block automatically for
+single transactions and ordered groups alongside the primary RPC. Explicit
+targets take precedence. A relay acknowledgment never settles the transaction.
+Canonical receipts settle each signed transaction independently.
+
+`BundleRouter.StagePreview` restricts early delivery to an exact Ethereum slot
+on builders that support ordered replacements. A preview handle can withdraw
+or finalize that submission with the same nonces and an increasing replacement
+sequence. Debuilder also supports an opt-in height range under the exact slot's
+timestamp. Callers retain nonce ownership through canonical settlement.
 
 A request can set `ConfirmAtInclusion` when its deadline requires replying in
 the block that mined it. The manager rechecks the canonical inclusion block

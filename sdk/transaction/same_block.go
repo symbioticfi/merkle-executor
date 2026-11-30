@@ -19,6 +19,7 @@ func (m *Manager) initialGroup(ctx context.Context, first *work) {
 	first.following = nil
 	ctx, cancel := context.WithDeadline(ctx, first.initialDeadline)
 	defer cancel()
+	m.warmBundleRoutes(ctx)
 	m.observe(ctx)
 	if m.pending != nil {
 		// An earlier signed nonce may still be live. Use the existing replacement
@@ -144,13 +145,23 @@ func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*ty
 		return last
 	}
 	target := members[0].req.Bundle
-	send := m.cfg.BroadcastBundleGroup
+	send := m.bundleGroupBroadcaster()
 	for _, w := range members[1:] {
 		next := w.req.Bundle
 		if target.BlockNumber != next.BlockNumber || !target.Earliest.Equal(next.Earliest) || !target.Latest.Equal(next.Latest) {
 			send = nil
 			break
 		}
+	}
+	if send != nil && target.BlockNumber == 0 {
+		head, deadline := members[0].signedHead, members[0].req.Deadline
+		for _, w := range members[1:] {
+			head = max(head, w.signedHead)
+			if end := w.req.Deadline; deadline.IsZero() || !end.IsZero() && end.Before(deadline) {
+				deadline = end
+			}
+		}
+		target = m.automaticBundleTarget(ctx, head, deadline)
 	}
 	var err error
 	if send != nil && target.BlockNumber != 0 && time.Now().Before(target.Latest) {
