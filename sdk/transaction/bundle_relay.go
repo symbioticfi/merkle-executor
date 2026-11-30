@@ -23,6 +23,12 @@ import (
 // NewBundleBroadcaster configures the standard eth_sendBundle RPC. The optional
 // Flashbots authentication identity is separate from the transaction signer.
 func NewBundleBroadcaster(endpoints []string, authKeyHex string) (BundleBroadcaster, error) {
+	send, err := NewBundleGroupBroadcaster(endpoints, authKeyHex)
+	return send.Single(), err
+}
+
+// NewBundleGroupBroadcaster fans out an ordered group to configured eth_sendBundle relays.
+func NewBundleGroupBroadcaster(endpoints []string, authKeyHex string) (BundleGroupBroadcaster, error) {
 	if len(endpoints) == 0 {
 		return nil, nil
 	}
@@ -43,8 +49,8 @@ func NewBundleBroadcaster(endpoints []string, authKeyHex string) (BundleBroadcas
 	endpoints = slices.Clone(endpoints)
 	// A signed transaction and authentication header must never follow a redirect.
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return func(ctx context.Context, tx *types.Transaction, target BundleTarget) error {
-		return broadcastBundle(ctx, client, endpoints, key, tx, target)
+	return func(ctx context.Context, txs []*types.Transaction, target BundleTarget) error {
+		return broadcastBundle(ctx, client, endpoints, key, txs, target)
 	}, nil
 }
 
@@ -55,7 +61,7 @@ type relayBundle struct {
 	MaxTimestamp int64    `json:"maxTimestamp"`
 }
 
-func broadcastBundle(ctx context.Context, client *http.Client, endpoints []string, key *ecdsa.PrivateKey, tx *types.Transaction, target BundleTarget) error {
+func broadcastBundle(ctx context.Context, client *http.Client, endpoints []string, key *ecdsa.PrivateKey, txs []*types.Transaction, target BundleTarget) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -66,12 +72,22 @@ func broadcastBundle(ctx context.Context, client *http.Client, endpoints []strin
 	if !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}
-	raw, err := tx.MarshalBinary()
-	if err != nil {
-		return errors.Errorf("encode bundle transaction: %w", err)
+	if len(txs) == 0 {
+		return errors.New("empty transaction bundle")
+	}
+	transactions := make([]string, len(txs))
+	for i, tx := range txs {
+		if tx == nil {
+			return errors.New("missing bundle transaction")
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			return errors.Errorf("encode bundle transaction: %w", err)
+		}
+		transactions[i] = hexutil.Encode(raw)
 	}
 	bundle := relayBundle{
-		Transactions: []string{hexutil.Encode(raw)}, BlockNumber: hexutil.EncodeUint64(target.BlockNumber),
+		Transactions: transactions, BlockNumber: hexutil.EncodeUint64(target.BlockNumber),
 		MaxTimestamp: target.Latest.Unix(),
 	}
 	if !target.Earliest.IsZero() {

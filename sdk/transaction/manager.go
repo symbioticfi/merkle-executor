@@ -1,4 +1,4 @@
-// Package transaction owns one process-local signer and its unresolved nonce.
+// Package transaction owns one process-local signer and its unresolved nonces.
 // Hosts own order and claim discovery and explicitly start the transaction worker.
 package transaction
 
@@ -39,13 +39,14 @@ const DefaultMaxGas = params.MaxTxGas
 const maxAttempts = 256 // Fail closed rather than evict any signed identity at an unresolved nonce.
 
 type Config struct {
-	MaxFeeGwei          float64
-	MaxGas              uint64
-	Confirmations       uint64
-	PollInterval        time.Duration
-	ReplacementInterval time.Duration
-	ShutdownTimeout     time.Duration
-	BroadcastBundle     BundleBroadcaster
+	MaxFeeGwei           float64
+	MaxGas               uint64
+	Confirmations        uint64
+	PollInterval         time.Duration
+	ReplacementInterval  time.Duration
+	ShutdownTimeout      time.Duration
+	BroadcastBundle      BundleBroadcaster
+	BroadcastBundleGroup BundleGroupBroadcaster
 }
 
 // FeeHistoryPolicy selects the lower median reward over the requested blocks.
@@ -108,6 +109,9 @@ type work struct {
 	signedHead      uint64
 	readyOnce       sync.Once
 	finished        bool
+	following       []*work // Set by the caller before handoff, consumed by the worker.
+	inGroup         bool
+	owned           *pendingNonce
 }
 
 type attempt struct {
@@ -125,10 +129,11 @@ type pendingNonce struct {
 	receiptCursor    int
 	observedAttempts int
 	prioritizedLast  bool
+	resolved         bool
 }
 
 // Manager has one unbuffered transaction handoff; domain backlogs stay in the solver.
-// The worker alone changes the pending nonce and its signed attempts.
+// The worker alone changes pending nonces and their signed attempts.
 type Manager struct {
 	// Metrics is configured by the host before Initialize and Start.
 	Metrics                   *Metrics
@@ -146,6 +151,9 @@ type Manager struct {
 	started                   bool
 	floor                     fees // A detached pricing snapshot for concurrent profitability reads.
 	pending                   *pendingNonce
+	future                    []*pendingNonce // Signed higher nonces in order.
+	group                     []*work
+	groupRemaining            int
 	current                   *work
 	nonceFloor                uint64
 }
@@ -342,7 +350,7 @@ func (m *Manager) Start(ctx context.Context) {
 		case <-ctx.Done():
 			close(m.stopping)
 			drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.cfg.ShutdownTimeout)
-			for m.current != nil || m.pending != nil {
+			for m.current != nil || m.pending != nil || len(m.group) != 0 {
 				m.step(drain, false)
 				if m.pending == nil {
 					break
@@ -358,11 +366,18 @@ func (m *Manager) Start(ctx context.Context) {
 			if m.current != nil {
 				m.finish(m.current, ErrStopped, nil)
 			}
+			for _, member := range m.group {
+				m.finish(member, ErrStopped, nil)
+			}
 			return
 		case w := <-m.queue:
-			m.current = w
-			m.Metrics.begin(w.req)
-			m.initial(ctx, w)
+			if len(w.following) > 0 {
+				m.initialGroup(ctx, w)
+			} else {
+				m.current = w
+				m.Metrics.begin(w.req)
+				m.initial(ctx, w)
+			}
 		case <-ticker.C:
 			m.step(ctx, true)
 		}
@@ -417,7 +432,11 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 		m.finish(w, protocolio.Failure("read pending nonce", err), nil)
 		return
 	}
-	if m.pending == nil && remote != nonce || m.pending != nil && (remote < nonce || remote > nonce+1) {
+	upper := nonce + 1
+	if len(m.future) != 0 {
+		upper = m.future[len(m.future)-1].nonce + 1
+	}
+	if m.pending == nil && remote != nonce || m.pending != nil && (remote < nonce || remote > upper) {
 		m.finish(w, errors.New("signer has unknown pending work"), nil)
 		return
 	}
@@ -469,11 +488,10 @@ func (m *Manager) invalid(ctx context.Context, w *work) error {
 	return ctx.Err()
 }
 func (m *Manager) prepare(ctx context.Context, w *work, nonce uint64, floor fees) (*types.Transaction, error) {
-	gas, priced, head, list, err := m.quote(ctx, w.req, floor)
+	unsigned, head, err := m.buildUnsigned(ctx, w, nonce, floor)
 	if err != nil {
 		return nil, err
 	}
-	unsigned := types.NewTx(&types.DynamicFeeTx{ChainID: m.chainID, Nonce: nonce, To: &w.req.To, Data: w.req.Data, Gas: gas, GasTipCap: priced.tip, GasFeeCap: priced.cap, AccessList: list})
 	if err := m.checkFunding(ctx, unsigned); err != nil {
 		return nil, err
 	}
@@ -496,6 +514,22 @@ func (m *Manager) prepare(ctx context.Context, w *work, nonce uint64, floor fees
 			return nil, errors.New("signer has unknown pending work")
 		}
 	}
+	tx, err := m.signPrepared(ctx, w, unsigned)
+	if err == nil {
+		w.signedHead = head
+	}
+	return tx, err
+}
+
+func (m *Manager) buildUnsigned(ctx context.Context, w *work, nonce uint64, floor fees) (*types.Transaction, uint64, error) {
+	gas, priced, head, list, err := m.quote(ctx, w.req, floor)
+	if err != nil {
+		return nil, 0, err
+	}
+	return types.NewTx(&types.DynamicFeeTx{ChainID: m.chainID, Nonce: nonce, To: &w.req.To, Data: w.req.Data, Gas: gas, GasTipCap: priced.tip, GasFeeCap: priced.cap, AccessList: list}), head, nil
+}
+
+func (m *Manager) signPrepared(ctx context.Context, w *work, unsigned *types.Transaction) (*types.Transaction, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -516,18 +550,22 @@ func (m *Manager) prepare(ctx context.Context, w *work, nonce uint64, floor fees
 	if err != nil || from != m.signer.Address() || signed.Type() != types.DynamicFeeTxType || txSigner.Hash(signed) != txSigner.Hash(unsigned) {
 		return nil, errors.New("signer changed transaction payload")
 	}
-	w.signedHead = head
 	return signed, nil
 }
 func (m *Manager) capture(w *work, tx *types.Transaction) {
-	for _, a := range m.pending.attempts {
+	m.captureNonce(m.pending, w, tx)
+	m.full.Store(len(m.pending.attempts) == maxAttempts)
+}
+
+func (m *Manager) captureNonce(nonce *pendingNonce, w *work, tx *types.Transaction) {
+	for _, a := range nonce.attempts {
 		if a.tx.Hash() == tx.Hash() && a.work == w {
 			return
 		}
 	}
-	m.pending.attempts = append(m.pending.attempts, attempt{tx: tx, work: w})
+	nonce.attempts = append(nonce.attempts, attempt{tx: tx, work: w})
+	w.owned = nonce
 	m.Metrics.signed()
-	m.full.Store(len(m.pending.attempts) == maxAttempts)
 	if !w.signed {
 		w.signed = true
 		w.readyOnce.Do(func() { close(w.ready) })
@@ -551,8 +589,8 @@ func (m *Manager) finish(w *work, err error, receipt *types.Receipt) {
 		return
 	}
 	result := Result{Err: err, Receipt: receipt}
-	if m.pending != nil {
-		for _, a := range m.pending.attempts {
+	if w.owned != nil {
+		for _, a := range w.owned.attempts {
 			if a.work == w {
 				result.Attempts = append(result.Attempts, a.tx.Hash())
 				result.Hash = a.tx.Hash()
@@ -570,6 +608,13 @@ func (m *Manager) finish(w *work, err error, receipt *types.Receipt) {
 		m.current = nil
 		m.releaseSlot()
 	}
+	if w.inGroup {
+		m.groupRemaining--
+		if m.groupRemaining == 0 {
+			m.group = nil
+			m.releaseSlot()
+		}
+	}
 }
 
 func (m *Manager) step(ctx context.Context, replace bool) {
@@ -580,6 +625,11 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	receipts, stopReceipts := context.WithTimeout(ctx, 15*time.Second)
 	m.observe(receipts)
 	stopReceipts()
+	for _, w := range m.group {
+		if !w.finished && !time.Now().Before(w.req.Deadline) {
+			m.finish(w, context.DeadlineExceeded, nil)
+		}
+	}
 	if m.current == nil {
 		return
 	}
@@ -656,15 +706,48 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	}
 }
 
-// observe checks every signed variant; only its request may receive the winning receipt.
+// observe checks each owned nonce, including higher nonces whose receipts are
+// already available while a predecessor's proof is delayed.
 func (m *Manager) observe(ctx context.Context) bool {
-	if m.pending == nil {
+	if m.pending == nil || ctx.Err() != nil {
 		return false
 	}
-	if ctx.Err() != nil {
+	confirmed := m.observeNonce(ctx, m.pending)
+	for _, pending := range m.future {
+		confirmed = m.observeNonce(ctx, pending) || confirmed
+	}
+	if !m.pending.resolved {
+		return confirmed
+	}
+	for m.pending != nil && m.pending.resolved {
+		m.pending = nil
+		if len(m.future) != 0 {
+			m.pending = m.future[0]
+			m.future[0] = nil
+			m.future = m.future[1:]
+		}
+	}
+	m.full.Store(false)
+	m.mu.Lock()
+	m.floor = fees{}
+	if m.pending != nil {
+		m.floor = m.pending.accepted
+	}
+	m.mu.Unlock()
+	return confirmed
+}
+
+func (m *Manager) observeNonce(ctx context.Context, pending *pendingNonce) bool {
+	if pending.resolved {
 		return false
 	}
-	pending := m.pending
+	var reportTo *work
+	if pending == m.pending {
+		reportTo = m.current
+	}
+	if reportTo == nil && len(pending.attempts) != 0 {
+		reportTo = pending.attempts[0].work
+	}
 	count := len(pending.attempts)
 	priority := -1
 	if count > pending.observedAttempts && !pending.prioritizedLast {
@@ -695,14 +778,14 @@ func (m *Manager) observe(ctx context.Context) bool {
 			continue
 		}
 		if err != nil {
-			if m.current != nil {
-				m.report(m.current, protocolio.Failure("read transaction receipt", err))
+			if reportTo != nil {
+				m.report(reportTo, protocolio.Failure("read transaction receipt", err))
 			}
 			continue
 		}
 		if _, err = executionFromReceipt(receipt, a.tx.Hash()); err != nil {
-			if m.current != nil {
-				m.report(m.current, err)
+			if reportTo != nil {
+				m.report(reportTo, err)
 			}
 			continue
 		}
@@ -720,8 +803,8 @@ func (m *Manager) observe(ctx context.Context) bool {
 		}
 		receipt, err = confirmReceipt(ctx, m.backend, receipt, depth)
 		if err != nil {
-			if m.current != nil {
-				m.report(m.current, err)
+			if reportTo != nil {
+				m.report(reportTo, err)
 			}
 			continue
 		}
@@ -729,18 +812,12 @@ func (m *Manager) observe(ctx context.Context) bool {
 			continue
 		}
 		m.Metrics.receipt(a.work.req, receipt)
-		if !a.work.finished {
-			m.finish(a.work, nil, receipt)
-		}
-		if m.current != nil && m.current.signed {
+		m.finish(a.work, nil, receipt)
+		if m.current != nil && m.current.signed && (m.current.owned == pending || pending == m.pending) {
 			m.finish(m.current, ErrNonceConsumed, nil)
 		}
-		m.nonceFloor = m.pending.nonce + 1
-		m.pending = nil
-		m.full.Store(false)
-		m.mu.Lock()
-		m.floor = fees{}
-		m.mu.Unlock()
+		m.nonceFloor = max(m.nonceFloor, pending.nonce+1)
+		pending.resolved = true
 		return true
 	}
 	return false
@@ -748,6 +825,15 @@ func (m *Manager) observe(ctx context.Context) bool {
 
 func (m *Manager) checkFunding(ctx context.Context, tx *types.Transaction) error {
 	cost := tx.Cost()
+	for _, nonce := range m.future {
+		if !nonce.resolved {
+			cost.Add(cost, nonce.attempts[0].tx.Cost())
+		}
+	}
+	return m.checkCost(ctx, cost)
+}
+
+func (m *Manager) checkCost(ctx context.Context, cost *big.Int) error {
 	if !uint256(cost) {
 		return errors.New("invalid maximum transaction cost")
 	}
@@ -858,8 +944,17 @@ func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Requ
 		return err
 	}
 	defer func() { m.Metrics.broadcast(req, kind, err) }()
-	if kind == "initial" && m.cfg.BroadcastBundle != nil && req.Bundle.BlockNumber != 0 && time.Now().Before(req.Bundle.Latest) {
-		return m.broadcastWithBundle(ctx, tx, req.Bundle)
+	if kind == "initial" && req.Bundle.BlockNumber != 0 && time.Now().Before(req.Bundle.Latest) {
+		send := m.cfg.BroadcastBundle
+		if send == nil {
+			send = m.cfg.BroadcastBundleGroup.Single()
+		}
+		if send != nil {
+			return withRelay(ctx, req.Bundle,
+				func(ctx context.Context) error { return m.broadcastPrimary(ctx, tx) },
+				func(ctx context.Context) error { return send(ctx, tx, req.Bundle) },
+			)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

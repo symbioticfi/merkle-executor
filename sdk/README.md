@@ -91,7 +91,9 @@ services' Merkle integrations use `Send`/`SendAsync` or `manager.Sender(name)` w
 `ExecutionRequest`/`ExecutionResult` for the same admission, signing, nonce,
 funding, fee-replacement and canonical-receipt lifecycle. Hosts can use
 `transaction.BatchQueue` to prepare and combine deadline-bound work after the
-manager grants the lane. Solvers and providers choose which work to submit and
+manager grants the lane. Independent calls that cannot share a multicall can
+opt into consecutive-nonce submission in a single block. Solvers and providers
+choose which work to submit and
 how to reconcile it. Hosts retain YAML, credentials, RPC transport selection
 and telemetry setup. Optional
 `transaction.NewMetrics` collectors record admitted outcomes, broadcasts,

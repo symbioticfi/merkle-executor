@@ -32,11 +32,20 @@ work and combine compatible items. After lane admission, the queue opens a batch
 window and calls the host's `Prepare` and `Build` callbacks. The host chooses the
 window and validates the work. The queue defers incompatible items and retries
 work that missed its cutoffs before signing while its callers are still waiting.
-Every admitted member receives the same transaction outcome. The optional
+Members sharing a transaction receive the same outcome. The optional
 `Release` callback unwinds excluded, unsigned or canonically reverted work.
 Included or uncertain work stays with the host's reconciliation policy.
 Use `recipes.BatchRoutedExecutions` to compose and simulate already authorized
 calls sharing a direct executor or AccessManager route.
+
+For independent work, a window can enable `SeparateTransactions`. The queue
+still tries to extend compatible multicalls, then builds a separate transaction
+for each remaining group. Hosts with already built calls can use
+`SendPreparedGroup` directly. The group shares a submission cutoff and each
+transaction has its own confirmation deadline and result. The worker checks
+the aggregate maximum sender cost and registers each consecutive nonce before
+broadcasting in order, without waiting for an earlier receipt. A revert affects
+only its own transaction.
 
 ## Signing and fees
 
@@ -60,11 +69,11 @@ estimation. The SDK chain client compares return data, logs and gas use at the
 same canonical head before choosing the access list. Hosts with their own
 backend can delegate to `chain.OptimizeAccessList`.
 
-`transaction.NewBundleBroadcaster` provides fanout to configured bundle relays
-and accepts the authentication key from the host. A request can select a
-single-block bundle target. After recording the signed identity, the manager
-submits identical bytes through the primary RPC and the relay fanout in parallel.
-Canonical receipt confirmation determines the outcome.
+`transaction.NewBundleGroupBroadcaster` provides fanout to configured bundle
+relays and accepts the authentication key from the host. A request can select a
+single-block bundle target. Requests in a group with a shared target travel in
+one ordered relay bundle alongside the primary RPC sends. Both paths submit
+the same signed bytes, and each canonical receipt determines its own outcome.
 
 A request can set `ConfirmAtInclusion` when its deadline requires replying in
 the block that mined it. The manager rechecks the canonical inclusion block
@@ -79,7 +88,13 @@ five-second retry interval, capped by the replacement interval and checked at ea
 
 ## Ownership and receipts
 
-One worker owns one unresolved nonce and its signed variants. The caller's
+One worker owns the signer's unresolved nonces and their signed variants.
+Ordinary admission works on the lowest unresolved nonce. A same-block group
+can open consecutive nonces on an idle signer. On a deadline, the SDK returns
+uncertain results for the signed transactions whose receipts are unresolved
+and retains ownership for subsequent reconciliation. A later request may
+replace the lowest unresolved nonce with the normal fee and funding checks.
+The caller's
 operation deadline bounds the first signature; the request's business deadline
 bounds later signing. Request expiry or obsolescence returns an uncertain result
 while retaining signed attempts. A freshly validated direct request can replace
