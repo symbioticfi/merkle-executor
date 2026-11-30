@@ -20,6 +20,18 @@ type BundleTarget struct {
 // BundleBroadcaster delivers the already signed transaction to configured builders.
 type BundleBroadcaster func(context.Context, *types.Transaction, BundleTarget) error
 
+// BundleGroupBroadcaster delivers ordered signed transactions in one block bundle.
+type BundleGroupBroadcaster func(context.Context, []*types.Transaction, BundleTarget) error
+
+func (send BundleGroupBroadcaster) Single() BundleBroadcaster {
+	if send == nil {
+		return nil
+	}
+	return func(ctx context.Context, tx *types.Transaction, target BundleTarget) error {
+		return send(ctx, []*types.Transaction{tx}, target)
+	}
+}
+
 type accessListOptimizer interface {
 	// OptimizedAccessList returns a list only when simulation preserves execution and saves gas.
 	OptimizedAccessList(context.Context, ethereum.CallMsg, *types.Header) types.AccessList
@@ -64,7 +76,7 @@ func (m *Manager) estimateGas(ctx context.Context, req Request, msg ethereum.Cal
 	return gas, nil, nil
 }
 
-func (m *Manager) broadcastWithBundle(ctx context.Context, tx *types.Transaction, target BundleTarget) error {
+func withRelay(ctx context.Context, target BundleTarget, primary, relay func(context.Context) error) error {
 	deadline := time.Now().Add(5 * time.Second)
 	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
 		deadline = end
@@ -75,12 +87,12 @@ func (m *Manager) broadcastWithBundle(ctx context.Context, tx *types.Transaction
 	go func() {
 		send, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
-		results <- m.broadcastPrimary(send, tx)
+		results <- primary(send)
 	}()
 	go func() {
 		send, cancel := context.WithDeadline(context.WithoutCancel(ctx), minTime(deadline, target.Latest))
 		defer cancel()
-		results <- m.cfg.BroadcastBundle(send, tx, target)
+		results <- relay(send)
 	}()
 	for range 2 {
 		select {

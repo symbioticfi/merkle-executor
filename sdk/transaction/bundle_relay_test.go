@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,11 +26,21 @@ func TestBuilderRoutesReceiveIdenticalSignedBytes(t *testing.T) {
 	}
 	to := common.Address{2}
 	chainID := big.NewInt(1)
-	tx, err := types.SignNewTx(key, types.LatestSignerForChainID(chainID), &types.DynamicFeeTx{
-		ChainID: chainID, To: &to, Gas: 21_000, GasFeeCap: big.NewInt(100),
-	})
-	if err != nil {
-		t.Fatal(err)
+	txs := make([]*types.Transaction, 2)
+	var expected []string
+	for i := range txs {
+		tx, err := types.SignNewTx(key, types.LatestSignerForChainID(chainID), &types.DynamicFeeTx{
+			ChainID: chainID, To: &to, Gas: 21_000, GasFeeCap: big.NewInt(100), Nonce: uint64(i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs[i] = tx
+		expected = append(expected, hexutil.Encode(raw))
 	}
 	target := BundleTarget{BlockNumber: 20, Latest: time.Now().Add(5 * time.Second)}
 	seen := make(chan string, 2)
@@ -55,10 +66,8 @@ func TestBuilderRoutesReceiveIdenticalSignedBytes(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		encoded, err := tx.MarshalBinary()
-		if err != nil || req.Method != "eth_sendBundle" || req.Params[0].BlockNumber != "0x14" ||
-			req.Params[0].MaxTimestamp != target.Latest.Unix() || len(req.Params[0].Transactions) != 1 ||
-			req.Params[0].Transactions[0] != hexutil.Encode(encoded) {
+		if req.Method != "eth_sendBundle" || req.Params[0].BlockNumber != "0x14" ||
+			req.Params[0].MaxTimestamp != target.Latest.Unix() || !slices.Equal(req.Params[0].Transactions, expected) {
 			t.Errorf("wrong target or transaction: %+v", req)
 			return
 		}
@@ -80,12 +89,12 @@ func TestBuilderRoutesReceiveIdenticalSignedBytes(t *testing.T) {
 	})
 	relay := httptest.NewServer(handler)
 	defer relay.Close()
-	send, err := NewBundleBroadcaster([]string{relay.URL + "/a", relay.URL + "/b"}, hexutil.Encode(crypto.FromECDSA(key)))
+	send, err := NewBundleGroupBroadcaster([]string{relay.URL + "/a", relay.URL + "/b"}, hexutil.Encode(crypto.FromECDSA(key)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	err = send(ctx, tx, target)
+	err = send(ctx, txs, target)
 	cancel()
 	close(releaseSlow)
 	if err != nil {

@@ -171,7 +171,7 @@ func practicalManager(t *testing.T, chain *practicalChain, signing signer.Signer
 	t.Helper()
 	return practicalManagerConfig(t, chain, signing, Config{MaxFeeGwei: 100, Confirmations: depth})
 }
-func practicalManagerConfig(t *testing.T, chain *practicalChain, signing signer.Signer, cfg Config) *Manager {
+func practicalManagerConfig(t *testing.T, chain Backend, signing signer.Signer, cfg Config) *Manager {
 	t.Helper()
 	m, err := New(chain, signing, big.NewInt(1), cfg, logr.Discard())
 	if err != nil {
