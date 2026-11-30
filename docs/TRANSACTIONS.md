@@ -38,6 +38,13 @@ A request can set `FeeHistoryPolicy` to select a lookback window and reward
 percentile. The policy takes the lower median of the per-block rewards, with a
 1 wei minimum and the configured maximum initial tip. It uses the history's
 next-block base fee when calculating the initial fee cap.
+An opted-in request can use an access list when the host backend verifies that
+it preserves execution at a lower gas cost. The probe is bounded and runs beside
+plain gas estimation. A request can also provide a single-block bundle target
+for a host-configured broadcaster. After recording the signed identity, the
+manager submits identical signed bytes through the primary and optional bundle
+paths in parallel. A relay acknowledgment never substitutes for canonical
+receipt confirmation.
 Replacements use `ReplacementInterval` as their normal cadence and wait for
 chain-head progress. Both fee fields increase by at least 12.5% over accepted
 fees, with fresh gas and funding checks. Rejected candidates do not raise the

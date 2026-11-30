@@ -45,6 +45,7 @@ type Config struct {
 	PollInterval        time.Duration
 	ReplacementInterval time.Duration
 	ShutdownTimeout     time.Duration
+	BroadcastBundle     BundleBroadcaster
 }
 
 // FeeHistoryPolicy selects the lower median reward over the requested blocks.
@@ -56,11 +57,13 @@ type FeeHistoryPolicy struct {
 }
 
 type Request struct {
-	To               common.Address
-	Data             []byte
-	Deadline         time.Time
-	MaxFeePerGas     *big.Int
-	FeeHistoryPolicy FeeHistoryPolicy
+	To                 common.Address
+	Data               []byte
+	Deadline           time.Time
+	MaxFeePerGas       *big.Int
+	FeeHistoryPolicy   FeeHistoryPolicy
+	OptimizeAccessList bool
+	Bundle             BundleTarget
 	// Obsolete reports business invalidity; errors preserve the signed lifecycle.
 	Obsolete func(context.Context) (bool, error)
 	Label    string
@@ -438,11 +441,11 @@ func (m *Manager) invalid(ctx context.Context, w *work) error {
 	return ctx.Err()
 }
 func (m *Manager) prepare(ctx context.Context, w *work, nonce uint64, floor fees) (*types.Transaction, error) {
-	gas, priced, head, err := m.quote(ctx, w.req, floor)
+	gas, priced, head, list, err := m.quote(ctx, w.req, floor)
 	if err != nil {
 		return nil, err
 	}
-	unsigned := types.NewTx(&types.DynamicFeeTx{ChainID: m.chainID, Nonce: nonce, To: &w.req.To, Data: w.req.Data, Gas: gas, GasTipCap: priced.tip, GasFeeCap: priced.cap})
+	unsigned := types.NewTx(&types.DynamicFeeTx{ChainID: m.chainID, Nonce: nonce, To: &w.req.To, Data: w.req.Data, Gas: gas, GasTipCap: priced.tip, GasFeeCap: priced.cap, AccessList: list})
 	if err := m.checkFunding(ctx, unsigned); err != nil {
 		return nil, err
 	}
@@ -796,36 +799,44 @@ func (m *Manager) MaxFeePerGas(ctx context.Context) (*big.Int, error) {
 	}
 	return ceiling, nil
 }
-func (m *Manager) quote(ctx context.Context, req Request, floor fees) (uint64, fees, uint64, error) {
+func (m *Manager) quote(ctx context.Context, req Request, floor fees) (uint64, fees, uint64, types.AccessList, error) {
 	priced, header, err := m.price(ctx, req, floor)
 	if err != nil {
-		return 0, fees{}, 0, err
+		return 0, fees{}, 0, nil, err
 	}
 	limit := min(m.cfg.MaxGas, header.GasLimit)
-	gas, err := m.backend.EstimateGas(ctx, ethereum.CallMsg{From: m.signer.Address(), To: &req.To, Data: req.Data, Gas: limit, GasFeeCap: priced.cap, GasTipCap: priced.tip})
+	msg := ethereum.CallMsg{From: m.signer.Address(), To: &req.To, Data: req.Data, Gas: limit, GasFeeCap: priced.cap, GasTipCap: priced.tip}
+	gas, list, err := m.estimateGas(ctx, req, msg, header)
 	if err != nil {
-		return 0, fees{}, 0, protocolio.Failure("estimate transaction gas", err)
+		return 0, fees{}, 0, nil, protocolio.Failure("estimate transaction gas", err)
 	}
 	if gas == 0 || gas > limit {
-		return 0, fees{}, 0, errors.New("transaction gas exceeds budget or block limit")
+		return 0, fees{}, 0, nil, errors.New("transaction gas exceeds budget or block limit")
 	}
 	margin := gas / 10
 	if gas%10 != 0 {
 		margin++
 	}
 	if gas > math.MaxUint64-margin {
-		return 0, fees{}, 0, errors.New("transaction gas overflows")
+		return 0, fees{}, 0, nil, errors.New("transaction gas overflows")
 	}
-	return min(gas+margin, limit), priced, header.Number.Uint64(), nil
+	return min(gas+margin, limit), priced, header.Number.Uint64(), list, nil
 }
 func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Request, kind string) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	defer func() { m.Metrics.broadcast(req, kind, err) }()
+	if kind == "initial" && m.cfg.BroadcastBundle != nil && req.Bundle.BlockNumber != 0 && time.Now().Before(req.Bundle.Latest) {
+		return m.broadcastWithBundle(ctx, tx, req.Bundle)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err = m.backend.SendTransaction(ctx, tx)
+	return m.broadcastPrimary(ctx, tx)
+}
+
+func (m *Manager) broadcastPrimary(ctx context.Context, tx *types.Transaction) error {
+	err := m.backend.SendTransaction(ctx, tx)
 	if err != nil {
 		message := strings.ToLower(err.Error())
 		if !strings.Contains(message, "already known") && !strings.Contains(message, "already imported") {
