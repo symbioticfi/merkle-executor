@@ -146,7 +146,7 @@ func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*ty
 	if m.cfg.BundleRouter == nil {
 		var last error
 		for i, tx := range txs {
-			if err := m.broadcast(ctx, tx, members[i].req, "group"); err != nil {
+			if err := m.broadcast(ctx, tx, members[i].req, "group", false); err != nil {
 				m.report(members[i], err)
 				last = err
 			}

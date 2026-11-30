@@ -454,7 +454,8 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 		m.finish(w, err, nil)
 		return
 	}
-	if m.pending == nil {
+	standalone := m.pending == nil
+	if standalone {
 		m.pending = &pendingNonce{nonce: nonce}
 	}
 	stopCaller()
@@ -463,7 +464,9 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 	if req.Bundle.BlockNumber == 0 {
 		req.Bundle = m.automaticBundleTarget(ctx, w.signedHead, req.Deadline)
 	}
-	err = m.broadcast(ctx, tx, req, "initial")
+	private := standalone && w.strict && w.req.Bundle == (BundleTarget{}) &&
+		w.req.Deadline.IsZero() && w.req.Obsolete == nil && !w.req.ConfirmAtInclusion
+	err = m.broadcast(ctx, tx, req, "initial", private)
 	m.pending.lastBundleBlock = req.Bundle.BlockNumber
 	if !definiteRejection(err) {
 		m.accept(tx)
@@ -739,7 +742,7 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	if m.cfg.BundleRouter != nil && len(m.future) > 0 {
 		err = m.rebroadcastBundleGroup(ctx, w, latest, req.Bundle, kind)
 	} else {
-		err = m.broadcast(ctx, latest, req, kind)
+		err = m.broadcast(ctx, latest, req, kind, false)
 	}
 	m.pending.lastBroadcast = time.Now()
 	m.pending.lastBundleBlock = req.Bundle.BlockNumber
@@ -985,13 +988,13 @@ func (m *Manager) quote(ctx context.Context, req Request, floor fees) (uint64, f
 	}
 	return min(gas+margin, limit), priced, header.Number.Uint64(), list, nil
 }
-func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Request, kind string) (err error) {
+func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Request, kind string, private bool) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	defer func() { m.Metrics.broadcast(req, kind, err) }()
 	if m.cfg.BundleRouter != nil {
-		return m.cfg.BundleRouter.Broadcast(ctx, []*types.Transaction{tx}, req.Bundle)
+		return m.cfg.BundleRouter.broadcast(ctx, []*types.Transaction{tx}, req.Bundle, private)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
