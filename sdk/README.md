@@ -18,8 +18,9 @@ state on disk.
 - `permissions`: bounded active-root curator artifact acquisition.
 - `protocolio`, `chain`: bounded HTTP/RPC, strict read batches, safe Multicall3
   getters and code-override simulations using host-owned transports.
-- `transaction`: the shared transaction engine for native sends and keeper execution;
-  one explicitly started manager owns each host signer and its nonce lane.
+- `transaction`: the shared transaction engine for direct sends and keeper
+  execution, with deadline-aware batching and bundle relay delivery. One
+  explicitly started manager owns each host signer and its nonce lane.
 - `signer`: signing primitive receiving credentials from the host.
 - `abi`, `bindings`, `protocoltypes`, `schemas`: generated interfaces and provenance.
 
@@ -88,10 +89,11 @@ Each solver process configures its own signer and `transaction.Manager`, then
 initializes it and explicitly runs `Start` on the host lifecycle context. Both
 services' Merkle integrations use `Send`/`SendAsync` or `manager.Sender(name)` with
 `ExecutionRequest`/`ExecutionResult` for the same admission, signing, nonce,
-funding, fee-replacement and canonical-receipt lifecycle. Solver orchestration
-and providers select and prioritize existing orders or claims. The transaction
-engine receives chosen calls; it does not own a domain work queue. Hosts retain
-YAML, credentials, RPC transport selection and telemetry setup. Optional
+funding, fee-replacement and canonical-receipt lifecycle. Hosts can use
+`transaction.BatchQueue` to prepare and combine deadline-bound work after the
+manager grants the lane. Solvers and providers choose which work to submit and
+how to reconcile it. Hosts retain YAML, credentials, RPC transport selection
+and telemetry setup. Optional
 `transaction.NewMetrics` collectors record admitted outcomes, broadcasts,
 canonical costs and unresolved ownership without background workers. Separate signers
 across processes are a trusted configuration assumption.
