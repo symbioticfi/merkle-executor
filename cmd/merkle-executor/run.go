@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -251,7 +252,18 @@ func newKeeper(env *environment) (*keeper.Keeper, *transaction.Manager, error) {
 		if txSigner.Address() != sender {
 			return nil, nil, errors.New("signer key does not match configured sender")
 		}
-		manager, err = transaction.New(env.client, txSigner, env.planner.ChainID, env.cfg.TxManager.SenderConfig(), env.log)
+		txConfig := env.cfg.TxManager.SenderConfig()
+		relays := env.cfg.Chain.BundleRelayURLs
+		authEnv := env.cfg.Chain.BundleAuthKeyEnv
+		authKey := os.Getenv(authEnv)
+		if len(relays) != 0 && authEnv != "" && authKey == "" {
+			return nil, nil, errors.Errorf("bundle authentication key %s is empty", authEnv)
+		}
+		txConfig.BroadcastBundleGroup, err = transaction.NewBundleGroupBroadcaster(relays, authKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		manager, err = transaction.New(env.client, txSigner, env.planner.ChainID, txConfig, env.log)
 		if err != nil {
 			return nil, nil, errors.Errorf("configure transaction manager: %w", err)
 		}

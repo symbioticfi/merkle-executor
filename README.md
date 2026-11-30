@@ -66,7 +66,8 @@ executor per transaction, preserving same-executor multicalls. It verifies numer
 permissions and the exact final unchanged-code transaction. Oversized execution
 lists are packed into a verified prefix; remaining work stays eligible for later
 cycles. Native repetition uses bounded growth probes rather than scanning every
-prefix length.
+prefix length. Send mode can submit separate envelopes for independent accounts
+with consecutive nonces and tracks each envelope's receipt independently.
 
 Planning and signing share `txManager.maxGas` (default 16,777,216), bounded also
 by the fresh block gas limit. Set an explicit YAML budget for other chain limits.
@@ -74,6 +75,9 @@ The sender estimates gas, applies bounded EIP-1559 fees and checks a fresh
 sending-endpoint balance against the final maximum gas cost before signing.
 The sending endpoint must serve `eth_getBalance`; invalid, unavailable or
 insufficient funding leaves no signed transaction or active nonce ownership.
+Send mode checks for access-list gas savings. Optional `chain.bundleRelayUrls`
+target the next block, with `chain.bundleAuthKeyEnv` naming the separate
+authentication key when required.
 Each solver process configures its own signer. Both services reuse the SDK
 transaction lifecycle for nonce admission, fees, signing and receipts. Solver
 orchestration and providers select existing orders or claims. Signed recipe work stays owned in RAM until canonical confirmation.

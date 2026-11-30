@@ -34,9 +34,11 @@ type Curator struct {
 }
 
 type Chain struct {
-	RPCURL      string `yaml:"rpcUrl"`
-	WriteRPCURL string `yaml:"writeRpcUrl"`
-	ChainID     uint64 `yaml:"chainId"`
+	RPCURL           string   `yaml:"rpcUrl"`
+	WriteRPCURL      string   `yaml:"writeRpcUrl"`
+	ChainID          uint64   `yaml:"chainId"`
+	BundleRelayURLs  []string `yaml:"bundleRelayUrls"`
+	BundleAuthKeyEnv string   `yaml:"bundleAuthKeyEnv"`
 }
 type Signer struct {
 	Address string `yaml:"address"`
@@ -82,6 +84,12 @@ func Load(path string) (*Config, error) {
 	cfg.Chain.WriteRPCURL, err = expandEndpoint(cfg.Chain.WriteRPCURL, "chain.writeRpcUrl")
 	if err != nil {
 		return nil, err
+	}
+	for i, endpoint := range cfg.Chain.BundleRelayURLs {
+		cfg.Chain.BundleRelayURLs[i], err = expandEndpoint(endpoint, "chain.bundleRelayUrls")
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = "simulate"
