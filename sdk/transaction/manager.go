@@ -7,6 +7,7 @@ import (
 	"context"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -109,7 +110,6 @@ type work struct {
 	readyOnce       sync.Once
 	finished        bool
 	following       []*work // Set by the caller before handoff, consumed by the worker.
-	inGroup         bool
 	owned           *pendingNonce
 }
 
@@ -153,7 +153,6 @@ type Manager struct {
 	pending                   *pendingNonce
 	future                    []*pendingNonce // Signed higher nonces in order.
 	group                     []*work
-	groupRemaining            int
 	current                   *work
 	nonceFloor                uint64
 }
@@ -627,12 +626,9 @@ func (m *Manager) finish(w *work, err error, receipt *types.Receipt) {
 		m.current = nil
 		m.releaseSlot()
 	}
-	if w.inGroup {
-		m.groupRemaining--
-		if m.groupRemaining == 0 {
-			m.group = nil
-			m.releaseSlot()
-		}
+	if slices.Contains(m.group, w) && !slices.ContainsFunc(m.group, func(member *work) bool { return !member.finished }) {
+		m.group = nil
+		m.releaseSlot()
 	}
 }
 

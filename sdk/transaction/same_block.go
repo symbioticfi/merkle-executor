@@ -34,9 +34,8 @@ func (m *Manager) initialGroup(ctx context.Context, first *work) {
 		return
 	}
 
-	m.group, m.groupRemaining = members, len(members)
+	m.group = members
 	for _, w := range members {
-		w.inGroup = true
 		m.Metrics.begin(w.req)
 	}
 	defer func() {

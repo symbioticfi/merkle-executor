@@ -18,21 +18,6 @@ type BundleTarget struct {
 	Latest      time.Time
 }
 
-// BundleBroadcaster delivers the already signed transaction to configured builders.
-type BundleBroadcaster func(context.Context, *types.Transaction, BundleTarget) error
-
-// BundleGroupBroadcaster delivers ordered signed transactions in one block bundle.
-type BundleGroupBroadcaster func(context.Context, []*types.Transaction, BundleTarget) error
-
-func (send BundleGroupBroadcaster) Single() BundleBroadcaster {
-	if send == nil {
-		return nil
-	}
-	return func(ctx context.Context, tx *types.Transaction, target BundleTarget) error {
-		return send(ctx, []*types.Transaction{tx}, target)
-	}
-}
-
 type accessListOptimizer interface {
 	// OptimizedAccessList returns a list only when simulation preserves execution and saves gas.
 	OptimizedAccessList(context.Context, ethereum.CallMsg, *types.Header) types.AccessList

@@ -2,6 +2,7 @@ package transaction
 
 import (
 	"crypto/ecdsa"
+	"encoding/json"
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -9,20 +10,13 @@ import (
 	"github.com/go-errors/errors"
 )
 
-// NewBundleBroadcaster configures the standard eth_sendBundle RPC. The optional
-// Flashbots authentication identity is separate from the transaction signer.
-func NewBundleBroadcaster(endpoints []string, authKeyHex string) (BundleBroadcaster, error) {
-	send, err := NewBundleGroupBroadcaster(endpoints, authKeyHex)
-	return send.Single(), err
-}
-
-// NewBundleGroupBroadcaster fans out an ordered group to configured eth_sendBundle relays.
-func NewBundleGroupBroadcaster(endpoints []string, authKeyHex string) (BundleGroupBroadcaster, error) {
-	router, err := NewBundleRouter(0, endpoints, authKeyHex)
-	if router == nil || err != nil {
-		return nil, err
-	}
-	return router.Broadcast, nil
+func rpcPayload(method string, params any) ([]byte, error) {
+	return json.Marshal(struct {
+		JSONRPC string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		ID      int    `json:"id"`
+		Params  any    `json:"params"`
+	}{"2.0", method, 1, params})
 }
 
 type relayBundle struct {

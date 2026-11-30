@@ -23,36 +23,21 @@ plan is discarded without settlement and must be freshly prepared.
 
 ## Deadline-aware batches
 
-`SendPrepared` reserves the signer's lane before asking a host to build a
-request. The callback returns the submission cutoff for the initial signature
-and broadcast. The request deadline governs confirmation and subsequent signing.
+`SendPreparedGroup` reserves the signer's lane before calling the host to
+build requests. The group shares an initial submission cutoff. Each request
+has its own confirmation deadline and outcome.
 
-Run `transaction.BatchQueue` on the host lifecycle context to queue deadline-bound
-work and combine compatible items. After lane admission, the queue opens a batch
-window and calls the host's `Prepare` and `Build` callbacks. The host chooses the
-window and validates the work. The queue defers incompatible items and retries
-work that missed its cutoffs before signing while its callers are still waiting.
-Members sharing a transaction receive the same outcome. The optional
-`Release` callback unwinds excluded, unsigned or canonically reverted work.
-Included or uncertain work stays with the host's reconciliation policy.
-Use `recipes.BatchRoutedExecutions` to compose and simulate already authorized
-calls sharing a direct executor or AccessManager route.
+`BatchQueue` runs on the host lifecycle context. It tries compatible multicalls
+first, then uses consecutive nonces for independently prepared work that needs
+separate transactions. The host chooses the window and supplies `Prepare`,
+`Build` and optional `Release` callbacks. `Release` unwinds excluded, unsigned
+or reverted work. Members of one multicall share its result.
+`recipes.BatchRoutedExecutions` composes and simulates calls on a shared route.
 
-For independent work, a window can enable `SeparateTransactions`. The queue
-still tries to extend compatible multicalls, then builds a separate transaction
-for each remaining group. Hosts with already built calls can use
-`SendPreparedGroup` directly. The group shares a submission cutoff and each
-transaction has its own confirmation deadline and result. The worker checks
-the aggregate maximum sender cost and registers each consecutive nonce before
-broadcasting in order, without waiting for an earlier receipt. A revert affects
-only its own transaction.
-
-Settlement hosts use `Sender.SubmitGroup` when each envelope needs a strict
-receipt ticket. Tickets retain signed ownership after the business deadline,
-and each receipt is routed to its own execution or award. The keeper keeps
-its validated multicalls and groups separate envelopes only across independent
-accounts. The shared sender probes for access-list savings and targets the next
-block on any configured bundle relays.
+`Sender.SubmitGroup` gives settlement hosts one receipt ticket per execution
+or award. The keeper groups separately simulated envelopes across disjoint
+accounts. The worker checks the combined funding and records every signed nonce
+before broadcast.
 
 ## Signing and fees
 
@@ -76,38 +61,23 @@ estimation. The SDK chain client compares return data, logs and gas use at the
 same canonical head before choosing the access list. Hosts with their own
 backend can delegate to `chain.OptimizeAccessList`.
 
-`transaction.NewBundleRouter` supplies the Ethereum mainnet builder catalog.
-It covers the core-synchronizer routes, direct Beaver Build and
-[Flashbots multiplexing](https://docs.flashbots.net/flashbots-auction/advanced/multiplexing)
-across the registered builders. Multiple ingresses are available for BuilderNet,
-Titan, Bombora, Eureka and Ultra Sound. The router warms connections, ranks
-regions using recent round-trip times, hedges slow requests and retries transient
-failures before the cutoff. Every delivery uses the same signed bytes. A separate
-request identity authenticates the bundle and can be generated in memory.
+`NewBundleRouter` defaults to the Ethereum mainnet builder catalog, including
+[Flashbots multiplexing](https://docs.flashbots.net/flashbots-auction/advanced/multiplexing).
+It warms and ranks regional endpoints and retries transient errors within the
+cutoff. The manager resubmits eligible bundles as the head advances. Explicit
+targets expire at their chosen block and time.
 
-With a router configured, the manager targets the next block automatically for
-single transactions and ordered groups through the builders. Eligible work with
-an automatic target is resubmitted as the head advances, with consecutive
-nonces kept together. An explicit target expires at its chosen block and time. A relay acknowledgment never settles the transaction.
-Canonical receipts settle each signed transaction independently.
+Fresh standalone requests without a business deadline or fixed target also
+get one attempt through Flashbots Protect Fast and MEV Blocker Fast.
+Flashbots gets a two-block cap. MEV Blocker Fast exposes no block cap.
+An explicit relay list replaces the default routes.
 
-The built-in mainnet routes also submit fresh standalone sends without a
-business deadline or fixed target to Flashbots Protect Fast and MEV Blocker
-Fast. Flashbots receives the second eligible block as its maximum. MEV Blocker
-Fast has no advertised expiration field, so the SDK makes one submission and
-keeps tracking it until canonical settlement. Later attempts use block-targeted
-bundles. An explicitly configured relay list is the entire route set.
+`BundleRouter.StagePreview` sends exact-slot previews to builders supporting
+sequenced replacement. Callers can finalize or withdraw a preview and retain
+nonce ownership through canonical settlement.
 
-`BundleRouter.StagePreview` restricts early delivery to an exact Ethereum slot
-on builders that support ordered replacements. A preview handle can withdraw
-or finalize that submission with the same nonces and an increasing replacement
-sequence. Debuilder also supports an opt-in height range under the exact slot's
-timestamp. Callers retain nonce ownership through canonical settlement.
-
-A request can set `ConfirmAtInclusion` when its deadline requires replying in
-the block that mined it. The manager rechecks the canonical inclusion block
-and receipt using depth zero. Other requests use the configured descendant
-depth. Identical signed transactions use their first owner's policy.
+`ConfirmAtInclusion` rechecks the canonical receipt with depth zero.
+Identical signed transactions use their first owner's confirmation policy.
 Replacements use `ReplacementInterval` as their normal cadence and wait for
 chain-head progress. Both fee fields increase by at least 12.5% over accepted
 fees, with fresh gas and funding checks. Rejected candidates do not raise the
@@ -119,12 +89,7 @@ five-second retry interval, capped by the replacement interval and checked at ea
 
 One worker owns the signer's unresolved nonces and their signed variants.
 Ordinary admission works on the lowest unresolved nonce. A same-block group
-can open consecutive nonces on an idle signer. On a deadline, the SDK returns
-uncertain results for the signed transactions whose receipts are unresolved
-and retains ownership for subsequent reconciliation. A later request may
-replace the lowest unresolved nonce with the normal fee and funding checks.
-The caller's
-operation deadline bounds the first signature; the request's business deadline
+can open consecutive nonces on an idle signer. The caller's operation deadline bounds the first signature; the request's business deadline
 bounds later signing. Request expiry or obsolescence returns an uncertain result
 while retaining signed attempts. A freshly validated direct request can replace
 that nonce. A keeper ticket instead stays busy and observes its signed work

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type privateTestTransport func(*http.Request) (*http.Response, error)
@@ -70,6 +73,8 @@ func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 					cutoff := time.Now().Add(time.Minute)
 					return []Request{{To: requests[0].To, Bundle: BundleTarget{BlockNumber: 1, Latest: cutoff}}}, cutoff, nil
 				})
+			} else if tc.requests == 1 {
+				err = manager.Sender("test").Submit(t.Context(), requests[0])
 			} else {
 				_, err = manager.Sender("test").SubmitGroup(t.Context(), requests)
 			}
@@ -100,6 +105,13 @@ func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 				json.Unmarshal(call.Params[0], &bundle) != nil || bundle.BlockNumber != "0x1" || len(bundle.Transactions) != tc.requests {
 				t.Fatalf("wrong initial bundle: %+v", bundle)
 			}
+			for i, raw := range bundle.Transactions {
+				var tx types.Transaction
+				message, err := hexutil.Decode(raw)
+				if err != nil || tx.UnmarshalBinary(message) != nil || tx.Nonce() != uint64(i) || tx.To() == nil || *tx.To() != requests[i].To {
+					t.Fatalf("wrong signed transaction at position %d", i)
+				}
+			}
 			if tc.private {
 				protect := initial["eth_sendPrivateTransaction"]
 				var p privateTransaction
@@ -119,8 +131,9 @@ func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 			backend.mu.Unlock()
 			if !tc.fixed {
 				retry := receive()
+				var next relayBundle
 				if retry.Method != "eth_sendBundle" || len(retry.Params) != 1 ||
-					json.Unmarshal(retry.Params[0], &bundle) != nil || bundle.BlockNumber != "0x2" {
+					json.Unmarshal(retry.Params[0], &next) != nil || next.BlockNumber != "0x2" || !slices.Equal(next.Transactions, bundle.Transactions) {
 					t.Fatalf("rebroadcast escaped the bundle route: %+v", retry)
 				}
 			}
