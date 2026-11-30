@@ -198,6 +198,7 @@ func TestAnvilNoonNativeBurnAndUSDCPayment(t *testing.T) {
 	cfg.Curator.URL = curator.URL + "/api/v1"
 	cfg.Strategies = []string{strings.ToLower(executor.Hex())}
 	cfg.Signer.Address = ""
+	cfg.Chain.BundleRelayURLs = []string{localBundleRelay(t, client)}
 	path := writeCLIConfig(t, t.TempDir(), cfg)
 	t.Setenv(cfg.Signer.KeyEnv, hex.EncodeToString(crypto.FromECDSA(key)))
 	prepare := func() (keeper.Plan, error) {

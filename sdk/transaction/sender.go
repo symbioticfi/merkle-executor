@@ -12,9 +12,68 @@ import (
 )
 
 type ExecutionRequest struct {
-	To   common.Address
-	Data []byte
+	To       common.Address
+	Data     []byte
+	Deadline time.Time
 }
+
+// ExecutionTicket owns one submission and its canonical receipt. Signed remains
+// true after polling so callers can distinguish unsigned failures from lost evidence.
+type ExecutionTicket interface {
+	Busy() bool
+	Signed() bool
+	Poll(context.Context) (*ExecutionResult, error)
+}
+
+type ExecutionGroupSender interface {
+	SubmitGroup(context.Context, []ExecutionRequest) ([]ExecutionTicket, error)
+}
+
+type executionTicket struct {
+	*Sender
+	signed bool
+}
+
+func (t executionTicket) Signed() bool { return t.signed }
+
+// MaxExecutionGroup bounds consecutive nonces admitted together.
+const MaxExecutionGroup = maxSameBlockTransactions
+
+// SubmitGroup sends independently validated execution envelopes together.
+// The caller's context bounds signing. Each returned ticket tracks its own
+// receipt past the request's deadline, just as the single strict sender does.
+func (s *Sender) SubmitGroup(ctx context.Context, requests []ExecutionRequest) ([]ExecutionTicket, error) {
+	if s.manager == nil {
+		return nil, errors.New("transaction manager required")
+	}
+	if s.Busy() {
+		return nil, ErrBusy
+	}
+	if len(requests) == 0 || len(requests) > MaxExecutionGroup {
+		return nil, errors.New("invalid execution group size")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	works, err := s.manager.sendPreparedGroup(ctx, true, func(ctx context.Context) ([]Request, time.Time, error) {
+		cutoff, _ := ctx.Deadline()
+
+		txs := make([]Request, len(requests))
+		for i, req := range requests {
+			txs[i] = s.request(req)
+		}
+		return txs, cutoff, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	tickets := make([]ExecutionTicket, len(works))
+	for i, w := range works {
+		<-w.ready
+		tickets[i] = executionTicket{Sender: &Sender{manager: s.manager, name: s.name, active: w}, signed: w.signed}
+	}
+	return tickets, nil
+}
+
 type ExecutionResult struct {
 	Hash      common.Hash
 	Execution *provider.Execution
@@ -41,8 +100,8 @@ func (s *Sender) Submit(ctx context.Context, req ExecutionRequest) error {
 	if s.manager == nil {
 		return errors.New("transaction manager required")
 	}
-	request := Request{To: req.To, Data: req.Data, Label: "execute_recipe", Solver: s.name}
-	if s.Deadline != nil {
+	request := s.request(req)
+	if request.Deadline.IsZero() && s.Deadline != nil {
 		request.Deadline = s.Deadline()
 	}
 	w, accepted := s.manager.admit(ctx, request, true)
@@ -57,6 +116,9 @@ func (s *Sender) Submit(ctx context.Context, req ExecutionRequest) error {
 		return result.Err
 	}
 	return ctx.Err()
+}
+func (s *Sender) request(req ExecutionRequest) Request {
+	return Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name, OptimizeAccessList: true}
 }
 func (s *Sender) Poll(ctx context.Context) (*ExecutionResult, error) {
 	s.mu.Lock()

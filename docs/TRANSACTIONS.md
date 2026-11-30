@@ -21,6 +21,18 @@ busy. A canonical receipt authorizes settlement; a canonical revert halts the
 selected recipe members. If an older owned call wins the same nonce, the newer
 plan is discarded without settlement and must be freshly prepared.
 
+## Deadline-aware batches
+
+`BatchQueue` prepares work after the SDK grants the signing lane, grouping
+compatible calls into a multicall and using consecutive nonces for independent
+calls. `recipes.BatchRoutedExecutions` simulates the combined call. Hosts choose
+the window and release excluded, unsigned or reverted preparations.
+
+`SendPreparedGroup` shares an initial submission cutoff and tracks each
+request's confirmation deadline. `Sender.SubmitGroup` gives keepers and award
+fillers one ticket per execution. The keeper groups disjoint accounts and the
+worker checks combined funding before signing.
+
 ## Signing and fees
 
 Before each signature, the manager checks the business deadline, optional
@@ -33,7 +45,33 @@ responses. Failures after signing never erase that identity.
 `Config.MaxGas` defaults to 16,777,216 and is also bounded by the fresh block gas
 limit. Hosts give the same budget to planning and signing. Fees use recent market
 tips and a cap of twice the base fee plus tip, bounded by `MaxFeeGwei` and any
-stricter request cap. `MaxFeePerGas` exposes the same pricing for solver economics.
+stricter request cap. `MaxFeePerGas` exposes the default pricing for solver economics.
+A request can set `FeeHistoryPolicy` to select a lookback window and reward
+percentile. The policy takes the lower median of the per-block rewards, with a
+1 wei minimum and the configured maximum initial tip. It uses the history's
+next-block base fee when calculating the initial fee cap.
+`Request.OptimizeAccessList` enables the bounded probe alongside plain gas
+estimation. The SDK chain client compares return data, logs and gas use at the
+same canonical head before choosing the access list. Hosts with their own
+backend can delegate to `chain.OptimizeAccessList`.
+
+`NewBundleRouter` defaults to the Ethereum mainnet builder catalog, including
+[Flashbots multiplexing](https://docs.flashbots.net/flashbots-auction/advanced/multiplexing).
+It warms and ranks regional endpoints and retries transient errors within the
+cutoff. The manager resubmits eligible bundles as the head advances. Explicit
+targets expire at their chosen block and time.
+
+Fresh standalone requests without a business deadline or fixed target also
+get one attempt through Flashbots Protect Fast and MEV Blocker Fast.
+Flashbots gets a two-block cap. MEV Blocker Fast exposes no block cap.
+An explicit relay list replaces the default routes.
+
+`BundleRouter.StagePreview` sends exact-slot previews to builders supporting
+sequenced replacement. Callers can finalize or withdraw a preview and retain
+nonce ownership through canonical settlement.
+
+`ConfirmAtInclusion` rechecks the canonical receipt with depth zero.
+Identical signed transactions use their first owner's confirmation policy.
 Replacements use `ReplacementInterval` as their normal cadence and wait for
 chain-head progress. Both fee fields increase by at least 12.5% over accepted
 fees, with fresh gas and funding checks. Rejected candidates do not raise the
@@ -43,8 +81,9 @@ five-second retry interval, capped by the replacement interval and checked at ea
 
 ## Ownership and receipts
 
-One worker owns one unresolved nonce and its signed variants. The caller's
-operation deadline bounds the first signature; the request's business deadline
+One worker owns the signer's unresolved nonces and their signed variants.
+Ordinary admission works on the lowest unresolved nonce. A same-block group
+can open consecutive nonces on an idle signer. The caller's operation deadline bounds the first signature; the request's business deadline
 bounds later signing. Request expiry or obsolescence returns an uncertain result
 while retaining signed attempts. A freshly validated direct request can replace
 that nonce. A keeper ticket instead stays busy and observes its signed work

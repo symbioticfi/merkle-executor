@@ -171,7 +171,7 @@ func practicalManager(t *testing.T, chain *practicalChain, signing signer.Signer
 	t.Helper()
 	return practicalManagerConfig(t, chain, signing, Config{MaxFeeGwei: 100, Confirmations: depth})
 }
-func practicalManagerConfig(t *testing.T, chain *practicalChain, signing signer.Signer, cfg Config) *Manager {
+func practicalManagerConfig(t *testing.T, chain Backend, signing signer.Signer, cfg Config) *Manager {
 	t.Helper()
 	m, err := New(chain, signing, big.NewInt(1), cfg, logr.Discard())
 	if err != nil {
@@ -371,6 +371,25 @@ func TestPracticalWrongSignerOrPayloadCannotBecomeOwned(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPracticalSameBlockConfirmationRejectsOrphan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newPracticalChain()
+		manager := practicalManager(t, chain, practicalSigning(t, "1"), 1)
+		results, accepted := manager.SendAsync(t.Context(), Request{
+			To: common.Address{1}, Deadline: time.Now().Add(5 * time.Second), ConfirmAtInclusion: true,
+		})
+		if !accepted {
+			t.Fatal("request was not admitted")
+		}
+		tx := practicalAttempt(t, chain, 1)
+		chain.mine(tx, types.ReceiptStatusSuccessful, 0)
+		chain.orphan(tx.Hash())
+		if result := <-results; !errors.Is(result.Err, context.DeadlineExceeded) || result.Included() {
+			t.Fatalf("accepted an orphaned receipt: %+v", result)
+		}
+	})
 }
 
 func TestPracticalCanonicalRevertWaitsForDepthAfterReorg(t *testing.T) {

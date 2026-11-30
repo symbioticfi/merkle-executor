@@ -45,6 +45,7 @@ type Keeper struct {
 
 	mu          sync.Mutex
 	active      *ExecutionPlan
+	group       []executionOwner
 	settlements map[string]*settlement
 	next        map[string]time.Time
 	halted      map[string]bool
@@ -54,7 +55,7 @@ type Keeper struct {
 func (k *Keeper) Pending() bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.active != nil || len(k.settlements) != 0
+	return k.active != nil || len(k.group) != 0 || len(k.settlements) != 0
 }
 
 func (k *Keeper) Tick(ctx context.Context) error {
@@ -144,9 +145,10 @@ func (k *Keeper) drain(ctx context.Context) error {
 					failures = append(failures, err)
 				}
 			}
-		} else if k.Sender.Busy() {
+		} else if len(k.group) == 0 && k.Sender.Busy() {
 			return errors.Join(append(failures, errors.New("sender has work without a keeper owner"))...)
 		}
+		failures = append(failures, k.pollGroup(ctx, visited)...)
 		reserved := map[common.Address]bool{}
 		for _, strategy := range k.Strategies {
 			if err := ctx.Err(); err != nil {
@@ -174,7 +176,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 			}
 		}
 		// Earlier external tasks progress even while another account owns the signer.
-		if k.active != nil {
+		if k.active != nil || len(k.group) != 0 {
 			return errors.Join(failures...)
 		}
 		var candidates []Strategy
@@ -232,6 +234,9 @@ func (k *Keeper) prepareAndSubmit(ctx context.Context, candidates []Strategy) (*
 	if err = validateExecutionComposition(plan, candidates); err != nil {
 		return &plan, err
 	}
+	if sender, ok := k.Sender.(transaction.ExecutionGroupSender); ok {
+		return k.submitGroup(operation, sender, candidates, plan)
+	}
 	to, data, err := plan.Transaction()
 	if err != nil {
 		return &plan, err
@@ -247,14 +252,22 @@ func (k *Keeper) prepareAndSubmit(ctx context.Context, candidates []Strategy) (*
 }
 
 func (k *Keeper) complete(result *transaction.ExecutionResult) error {
+	done, err := k.completePlan(k.active, result)
+	if done {
+		k.active = nil
+	}
+	return err
+}
+
+func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.ExecutionResult) (bool, error) {
 	if result.Hash == (common.Hash{}) || result.Execution == nil || result.Execution.TxHash != result.Hash {
-		return errors.New("sender returned invalid execution identity")
+		return false, errors.New("sender returned invalid execution identity")
 	}
 	if err := result.Execution.Validate(); err != nil {
-		return err
+		return false, err
 	}
 	var evidence *provider.Execution
-	for _, member := range k.active.Members {
+	for _, member := range plan.Members {
 		if result.Reverted {
 			k.halted[member.Name] = true
 			k.observe(member.Name, errors.New("execution reverted"))
@@ -276,11 +289,10 @@ func (k *Keeper) complete(result *transaction.ExecutionResult) error {
 		}
 		k.settlements[member.Name] = work
 	}
-	k.active = nil
 	if result.Reverted {
-		return errors.New("executor transaction reverted; selected executors halted for this process")
+		return true, errors.New("executor transaction reverted; selected executors halted for this process")
 	}
-	return nil
+	return true, nil
 }
 
 func (k *Keeper) advance(ctx context.Context, work *settlement) error {

@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -95,7 +96,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	}()
 	chainID := new(big.Int).SetUint64(cfg.Chain.ChainID)
 	startup, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
-	client, err := chain.Dial(startup, cfg.Chain.RPCURL, cfg.Chain.WriteRPCURL, chainID, common.HexToAddress(config.StandardMulticall3))
+	client, err := chain.Dial(startup, cfg.Chain.RPCURL, "", chainID, common.HexToAddress(config.StandardMulticall3))
 	cancel()
 	if err != nil {
 		return nil, err
@@ -251,7 +252,21 @@ func newKeeper(env *environment) (*keeper.Keeper, *transaction.Manager, error) {
 		if txSigner.Address() != sender {
 			return nil, nil, errors.New("signer key does not match configured sender")
 		}
-		manager, err = transaction.New(env.client, txSigner, env.planner.ChainID, env.cfg.TxManager.SenderConfig(), env.log)
+		txConfig := env.cfg.TxManager.SenderConfig()
+		relays := env.cfg.Chain.BundleRelayURLs
+		authEnv := env.cfg.Chain.BundleAuthKeyEnv
+		authKey := os.Getenv(authEnv)
+		if (len(relays) != 0 || relays == nil && env.cfg.Chain.ChainID == 1) && authEnv != "" && authKey == "" {
+			return nil, nil, errors.Errorf("bundle authentication key %s is empty", authEnv)
+		}
+		txConfig.BundleRouter, err = transaction.NewBundleRouter(env.cfg.Chain.ChainID, relays, authKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		if env.cfg.Chain.ChainID == 1 && txConfig.BundleRouter == nil {
+			return nil, nil, errors.New("Ethereum mainnet sending requires a bundle route")
+		}
+		manager, err = transaction.New(env.client, txSigner, env.planner.ChainID, txConfig, env.log)
 		if err != nil {
 			return nil, nil, errors.Errorf("configure transaction manager: %w", err)
 		}
