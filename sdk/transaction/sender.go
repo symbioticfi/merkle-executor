@@ -57,7 +57,7 @@ func (s *Sender) SubmitGroup(ctx context.Context, requests []ExecutionRequest) (
 	works, err := s.manager.sendPreparedGroup(ctx, true, func(ctx context.Context) ([]Request, time.Time, error) {
 		cutoff, _ := ctx.Deadline()
 		target := BundleTarget{}
-		if s.manager.cfg.BroadcastBundle != nil || s.manager.cfg.BroadcastBundleGroup != nil {
+		if s.manager.cfg.BundleRouter == nil && (s.manager.cfg.BroadcastBundle != nil || s.manager.cfg.BroadcastBundleGroup != nil) {
 			head, err := s.manager.backend.HeaderByNumber(ctx, nil)
 			if err != nil {
 				return nil, time.Time{}, err
@@ -113,7 +113,7 @@ func (s *Sender) Submit(ctx context.Context, req ExecutionRequest) error {
 	if s.manager == nil {
 		return errors.New("transaction manager required")
 	}
-	request := Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name}
+	request := Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name, OptimizeAccessList: true}
 	if request.Deadline.IsZero() && s.Deadline != nil {
 		request.Deadline = s.Deadline()
 	}

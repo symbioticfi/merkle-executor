@@ -19,7 +19,8 @@ state on disk.
 - `protocolio`, `chain`: bounded HTTP/RPC, strict read batches, safe Multicall3
   getters and code-override simulations using host-owned transports.
 - `transaction`: the shared transaction engine for direct sends and keeper
-  execution, with deadline-aware batching and bundle relay delivery. One
+  execution, with deadline-aware batching and regional bundle delivery to Ethereum
+  mainnet builders. One
   explicitly started manager owns each host signer and its nonce lane.
 - `signer`: signing primitive receiving credentials from the host.
 - `abi`, `bindings`, `protocoltypes`, `schemas`: generated interfaces and provenance.

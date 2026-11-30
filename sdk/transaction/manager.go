@@ -47,6 +47,7 @@ type Config struct {
 	ShutdownTimeout      time.Duration
 	BroadcastBundle      BundleBroadcaster
 	BroadcastBundleGroup BundleGroupBroadcaster
+	BundleRouter         *BundleRouter
 }
 
 // FeeHistoryPolicy selects the lower median reward over the requested blocks.
@@ -409,6 +410,7 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 		m.finish(w, err, nil)
 		return
 	}
+	m.warmBundleRoutes(ctx)
 	m.observe(ctx)
 	if m.pending != nil && len(m.pending.attempts) >= maxAttempts {
 		m.finish(w, ErrBusy, nil)
@@ -454,7 +456,11 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 	}
 	stopCaller()
 	m.capture(w, tx)
-	err = m.broadcast(ctx, tx, w.req, "initial")
+	req := w.req
+	if req.Bundle.BlockNumber == 0 {
+		req.Bundle = m.automaticBundleTarget(ctx, w.signedHead, req.Deadline)
+	}
+	err = m.broadcast(ctx, tx, req, "initial")
 	if !definiteRejection(err) {
 		m.accept(tx)
 	}
@@ -953,7 +959,7 @@ func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Requ
 	if kind == "initial" && req.Bundle.BlockNumber != 0 && time.Now().Before(req.Bundle.Latest) {
 		send := m.cfg.BroadcastBundle
 		if send == nil {
-			send = m.cfg.BroadcastBundleGroup.Single()
+			send = m.bundleGroupBroadcaster().Single()
 		}
 		if send != nil {
 			return withRelay(ctx, req.Bundle,
