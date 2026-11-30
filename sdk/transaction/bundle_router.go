@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -65,7 +66,7 @@ func NewBundleRouter(chainID uint64, endpoints []string, authKeyHex string) (*Bu
 		if err != nil {
 			return nil, errors.New("invalid bundle authentication key")
 		}
-	} else if requiresBundleAuth(routes) {
+	} else if slices.ContainsFunc(routes, func(route builderRoute) bool { return route.name != "" }) {
 		var err error
 		key, err = crypto.GenerateKey()
 		if err != nil {
@@ -77,15 +78,6 @@ func NewBundleRouter(chainID uint64, endpoints []string, authKeyHex string) (*Bu
 		privateTransactions: chainID == 1 && endpoints == nil,
 		client:              &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
-}
-
-func requiresBundleAuth(routes []builderRoute) bool {
-	for _, route := range routes {
-		if route.name != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // Broadcast submits the same signed bytes to the routes that support the

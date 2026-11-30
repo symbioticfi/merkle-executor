@@ -2,6 +2,7 @@ package transaction
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -126,14 +127,10 @@ func (r *BundleRouter) regionOrder(route builderRoute) ([]string, time.Duration)
 	}
 	slices.SortStableFunc(regions, func(a, b string) int {
 		x, y := latency[a], latency[b]
-		switch {
-		case x == y:
-			return 0
-		case x != 0 && (y == 0 || x < y):
-			return -1
-		default:
-			return 1
+		if x == 0 || y == 0 {
+			return cmp.Compare(y, x) // Unsampled regions stay last.
 		}
+		return cmp.Compare(x, y)
 	})
 	if route.name == "titan" {
 		// Titan's geo endpoint resolves to an existing region. Race two distinct
@@ -150,7 +147,6 @@ func (r *BundleRouter) regionOrder(route builderRoute) ([]string, time.Duration)
 		globalRTT = fastest
 	}
 	return endpoints, max(150*time.Millisecond, min(750*time.Millisecond, 2*globalRTT))
-
 }
 
 func (r *BundleRouter) sendToBuilder(ctx context.Context, submission bundleSubmission) bool {
@@ -165,15 +161,18 @@ func (r *BundleRouter) sendToBuilder(ctx context.Context, submission bundleSubmi
 	}
 
 	endpoints, hedgeDelay := r.regionOrder(submission.route)
+	sendRegion := func(ctx context.Context, endpoint string) bool {
+		return r.sendToRegion(ctx, endpoint, auth, body, nullACK, submission.route.name == "eureka")
+	}
 	if len(endpoints) == 1 {
-		return r.sendToRegion(ctx, endpoints[0], auth, body, nullACK, submission.route.name == "eureka")
+		return sendRegion(ctx, endpoints[0])
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make(chan bool, len(endpoints))
 	send := func(endpoint string) {
 		go func() {
-			results <- r.sendToRegion(ctx, endpoint, auth, body, nullACK, submission.route.name == "eureka")
+			results <- sendRegion(ctx, endpoint)
 		}()
 	}
 	send(endpoints[0])
@@ -295,20 +294,17 @@ func (r builderReply) backoff(eureka bool) time.Duration {
 		case 429:
 			return time.Second
 		}
-		for _, terminal := range []string{"revert", "unauthoriz", "forbidden", "invalid signature", "authentication", "nonce too", "invalid nonce", "nonce mismatch", "insufficient funds", "insufficient balance"} {
-			if strings.Contains(msg, terminal) {
-				return 0
-			}
+		if containsAny(msg, "revert", "unauthoriz", "forbidden", "invalid signature", "authentication",
+			"nonce too", "invalid nonce", "nonce mismatch", "insufficient funds", "insufficient balance") {
+			return 0
 		}
-		if strings.Contains(msg, "too many requests") || strings.Contains(msg, "rate limit") {
+		if containsAny(msg, "too many requests", "rate limit") {
 			return time.Second
 		}
-		for _, transient := range []string{"unknown parent", "unknown block", "stale parent", "header not found", "node is behind", "parent not", "too early"} {
-			if strings.Contains(msg, transient) {
-				return 150 * time.Millisecond
-			}
+		if containsAny(msg, "unknown parent", "unknown block", "stale parent", "header not found", "node is behind", "parent not", "too early") {
+			return 150 * time.Millisecond
 		}
-		if strings.Contains(msg, "busy") || strings.Contains(msg, "unavailable") || strings.Contains(msg, "overloaded") || strings.Contains(msg, "queue full") {
+		if containsAny(msg, "busy", "unavailable", "overloaded", "queue full") {
 			return 250 * time.Millisecond
 		}
 	}
@@ -319,4 +315,13 @@ func (r builderReply) backoff(eureka bool) time.Duration {
 		return 150 * time.Millisecond
 	}
 	return 0
+}
+
+func containsAny(message string, phrases ...string) bool {
+	for _, phrase := range phrases {
+		if strings.Contains(message, phrase) {
+			return true
+		}
+	}
+	return false
 }

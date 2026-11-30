@@ -229,8 +229,7 @@ func (q *BatchQueue[I, P]) sendBatch(ctx context.Context, deferred *[]*batchJob[
 			}
 			return nil, time.Time{}, err
 		}
-		initial := batchTx[I, P]{jobs: []*batchJob[I, P]{first}, values: []P{member}}
-		initial.request, err = window.Build(begin, initial.values)
+		_, initial, err := placeBatchMember(begin, window, nil, first, member)
 		txs = append(txs, initial)
 		if err != nil {
 			return nil, time.Time{}, err
@@ -245,33 +244,15 @@ func (q *BatchQueue[I, P]) sendBatch(ctx context.Context, deferred *[]*batchJob[
 				next.done <- batchReply[P]{err: context.DeadlineExceeded}
 				continue
 			}
-			memberCtx, stopMember := context.WithDeadline(work, window.BatchBy)
-			stopWaiting := context.AfterFunc(next.ctx, stopMember)
-			value, prepErr := window.Prepare(memberCtx, next.value)
-			var envelope batchTx[I, P]
-			var index int
-			if prepErr == nil {
-				index, envelope, err = placeBatchMember(memberCtx, window, txs, next, value)
-			} else {
-				err = prepErr
-			}
-			stopWaiting()
-			stopMember()
-			if err != nil || next.ctx.Err() != nil {
-				if prepErr == nil {
-					releaseBatch(window.Release, []P{value})
-				}
+			placed, err := window.add(work, txs, next)
+			if err != nil {
 				if next.ctx.Err() != nil {
 					continue
 				}
 				*deferred = append([]*batchJob[I, P]{next}, *deferred...)
 				break
 			}
-			if index == len(txs) {
-				txs = append(txs, envelope)
-			} else {
-				txs[index] = envelope
-			}
+			txs = placed
 			count++
 		}
 		if !time.Now().Before(window.SubmitBy) {
@@ -285,26 +266,49 @@ func (q *BatchQueue[I, P]) sendBatch(ctx context.Context, deferred *[]*batchJob[
 	})
 	stop()
 	if err != nil {
-		if len(txs) == 0 {
-			txs = append(txs, batchTx[I, P]{jobs: []*batchJob[I, P]{first}})
-		}
 		retry := first.ctx.Err() != nil || errors.Is(err, errBatchCutoff) ||
 			(!window.SubmitBy.IsZero() && errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(window.SubmitBy))
-		var jobs []*batchJob[I, P]
-		for _, tx := range txs {
-			releaseBatch(window.Release, tx.values)
-			if retry {
+		jobs := []*batchJob[I, P]{first}
+		if len(txs) != 0 {
+			jobs = nil
+			for _, tx := range txs {
+				releaseBatch(window.Release, tx.values)
 				jobs = append(jobs, tx.jobs...)
-			} else {
-				for _, job := range tx.jobs {
-					job.done <- batchReply[P]{err: err}
-				}
 			}
 		}
-		return jobs
+		if retry {
+			return jobs
+		}
+		for _, job := range jobs {
+			job.done <- batchReply[P]{err: err}
+		}
+		return nil
 	}
 
 	return completeBatch(ctx, first.ctx, window, txs, results)
+}
+
+func (window BatchWindow[I, P]) add(ctx context.Context, txs []batchTx[I, P], job *batchJob[I, P]) ([]batchTx[I, P], error) {
+	ctx, cancel := context.WithDeadline(ctx, window.BatchBy)
+	defer cancel()
+	stop := context.AfterFunc(job.ctx, cancel)
+	defer stop()
+	value, err := window.Prepare(ctx, job.value)
+	if err != nil {
+		return nil, err
+	}
+	index, tx, err := placeBatchMember(ctx, window, txs, job, value)
+	if err = errors.Join(err, job.ctx.Err()); err != nil {
+		if window.Release != nil {
+			window.Release(value)
+		}
+		return nil, err
+	}
+	if index == len(txs) {
+		return append(txs, tx), nil
+	}
+	txs[index] = tx
+	return txs, nil
 }
 
 func placeBatchMember[I, P any](ctx context.Context, window BatchWindow[I, P], txs []batchTx[I, P], job *batchJob[I, P], value P) (int, batchTx[I, P], error) {
@@ -315,7 +319,7 @@ func placeBatchMember[I, P any](ctx context.Context, window BatchWindow[I, P], t
 			return i, batchTx[I, P]{request: req, jobs: append(tx.jobs, job), values: values}, nil
 		}
 	}
-	if len(txs) < maxSameBlockTransactions && ctx.Err() == nil {
+	if len(txs) == 0 || len(txs) < maxSameBlockTransactions && ctx.Err() == nil {
 		values := []P{value}
 		req, err := window.Build(ctx, values)
 		return len(txs), batchTx[I, P]{request: req, jobs: []*batchJob[I, P]{job}, values: values}, err

@@ -3,6 +3,7 @@ package chain
 import (
 	"bytes"
 	"context"
+	"maps"
 	"slices"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -38,7 +40,10 @@ func OptimizeAccessList(ctx context.Context, client *rpc.Client, msg ethereum.Ca
 		return nil
 	}
 	at := rpc.BlockNumberOrHashWithHash(head.Hash(), true)
-	base := accessListArg(msg)
+	base := protocolio.CallArgument(msg)
+	if len(msg.AccessList) == 0 {
+		delete(base, "accessList")
+	}
 	var generated struct {
 		AccessList types.AccessList `json:"accessList"`
 		Error      string           `json:"error"`
@@ -47,7 +52,7 @@ func OptimizeAccessList(ctx context.Context, client *rpc.Client, msg ethereum.Ca
 		return nil
 	}
 
-	listed := accessListArg(msg)
+	listed := maps.Clone(base)
 	listed["accessList"] = generated.AccessList
 	var variants [2]simulationCall
 	group, probe := errgroup.WithContext(ctx)
@@ -78,30 +83,4 @@ func cheaperAccessList(base, listed simulationCall) bool {
 		slices.EqualFunc(base.Logs, listed.Logs, func(a, b simulationLog) bool {
 			return a.Address == b.Address && slices.Equal(a.Topics, b.Topics) && bytes.Equal(a.Data, b.Data)
 		})
-}
-
-func accessListArg(msg ethereum.CallMsg) map[string]any {
-	args := map[string]any{"from": msg.From, "to": msg.To}
-	if len(msg.Data) != 0 {
-		args["input"] = hexutil.Bytes(msg.Data)
-	}
-	if msg.Gas != 0 {
-		args["gas"] = hexutil.Uint64(msg.Gas)
-	}
-	if msg.Value != nil {
-		args["value"] = (*hexutil.Big)(msg.Value)
-	}
-	if msg.GasPrice != nil {
-		args["gasPrice"] = (*hexutil.Big)(msg.GasPrice)
-	}
-	if msg.GasFeeCap != nil {
-		args["maxFeePerGas"] = (*hexutil.Big)(msg.GasFeeCap)
-	}
-	if msg.GasTipCap != nil {
-		args["maxPriorityFeePerGas"] = (*hexutil.Big)(msg.GasTipCap)
-	}
-	if len(msg.AccessList) != 0 {
-		args["accessList"] = msg.AccessList
-	}
-	return args
 }

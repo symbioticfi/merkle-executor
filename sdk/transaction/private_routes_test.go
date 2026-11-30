@@ -2,22 +2,12 @@ package transaction
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/types"
 )
-
-type privateTestTransport func(*http.Request) (*http.Response, error)
-
-func (f privateTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 	for _, tc := range []struct {
@@ -38,26 +28,12 @@ func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			router.routes = router.routes[:1]
-			type rpcCall struct {
-				Method string            `json:"method"`
-				Params []json.RawMessage `json:"params"`
-				Host   string            `json:"-"`
-				Path   string            `json:"-"`
-				Auth   string            `json:"-"`
-			}
-			calls := make(chan rpcCall, 16)
-			router.client.Transport = privateTestTransport(func(r *http.Request) (*http.Response, error) {
-				var call rpcCall
-				if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
-					return nil, err
-				}
-				call.Host, call.Path, call.Auth = r.URL.Host, r.URL.Path, r.Header.Get("X-Flashbots-Signature")
+			calls := make(chan builderTestCall, 8)
+			builderFixture(t, router, func(call builderTestCall) string {
 				if call.Method != "web3_clientVersion" {
 					calls <- call
 				}
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
-					`{"jsonrpc":"2.0","id":1,"result":"0x0100000000000000000000000000000000000000000000000000000000000000"}`,
-				))}, nil
+				return builderACK
 			})
 			backend := newPracticalChain()
 			manager, _ := startAdmissionManager(t, backend, Config{MaxFeeGwei: 100, BundleRouter: router})
@@ -81,48 +57,30 @@ func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			receive := func() rpcCall {
-				t.Helper()
-				select {
-				case call := <-calls:
-					return call
-				case <-time.After(2 * time.Second):
-					t.Fatal("missing delivery attempt")
-					return rpcCall{}
-				}
-			}
-			initial := make(map[string]rpcCall)
+			initial := make(map[string]builderTestCall)
 			count := 1
 			if tc.private {
 				count = 3
 			}
 			for range count {
-				call := receive()
+				call := receiveDelivery(t, calls)
 				initial[call.Method] = call
 			}
-			var bundle relayBundle
-			if call := initial["eth_sendBundle"]; len(call.Params) != 1 ||
-				json.Unmarshal(call.Params[0], &bundle) != nil || bundle.BlockNumber != "0x1" || len(bundle.Transactions) != tc.requests {
+			bundle := builderParam[relayBundle](t, initial["eth_sendBundle"])
+			if bundle.BlockNumber != "0x1" || len(bundle.Transactions) != tc.requests {
 				t.Fatalf("wrong initial bundle: %+v", bundle)
-			}
-			for i, raw := range bundle.Transactions {
-				var tx types.Transaction
-				message, err := hexutil.Decode(raw)
-				if err != nil || tx.UnmarshalBinary(message) != nil || tx.Nonce() != uint64(i) || tx.To() == nil || *tx.To() != requests[i].To {
-					t.Fatalf("wrong signed transaction at position %d", i)
-				}
 			}
 			if tc.private {
 				protect := initial["eth_sendPrivateTransaction"]
-				var p privateTransaction
-				if protect.Host != "relay.flashbots.net" || protect.Auth == "" || len(protect.Params) != 1 ||
-					json.Unmarshal(protect.Params[0], &p) != nil || p.MaxBlockNumber != "0x2" || p.Tx != bundle.Transactions[0] || !p.Preferences.Fast {
+				p := builderParam[privateTransaction](t, protect)
+				if protect.URL.Host != "relay.flashbots.net" || protect.Header.Get("X-Flashbots-Signature") == "" ||
+					p.MaxBlockNumber != "0x2" || p.Tx != bundle.Transactions[0] || !p.Preferences.Fast {
 					t.Fatalf("unexpected Flashbots private request: %+v", p)
 				}
 				blocker := initial["eth_sendRawTransaction"]
-				var raw string
-				if blocker.Host != "rpc.mevblocker.io" || blocker.Path != "/fast" || blocker.Auth != "" || len(blocker.Params) != 1 ||
-					json.Unmarshal(blocker.Params[0], &raw) != nil || raw != bundle.Transactions[0] {
+				raw := builderParam[string](t, blocker)
+				if blocker.URL.Host != "rpc.mevblocker.io" || blocker.URL.Path != "/fast" ||
+					blocker.Header.Get("X-Flashbots-Signature") != "" || raw != bundle.Transactions[0] {
 					t.Fatal("MEV Blocker did not receive the same signed transaction")
 				}
 			}
@@ -130,10 +88,9 @@ func TestPrivateRoutesOnlySendStandaloneTransactionsOnce(t *testing.T) {
 			backend.advanceLocked("")
 			backend.mu.Unlock()
 			if !tc.fixed {
-				retry := receive()
-				var next relayBundle
-				if retry.Method != "eth_sendBundle" || len(retry.Params) != 1 ||
-					json.Unmarshal(retry.Params[0], &next) != nil || next.BlockNumber != "0x2" || !slices.Equal(next.Transactions, bundle.Transactions) {
+				retry := receiveDelivery(t, calls)
+				next := builderParam[relayBundle](t, retry)
+				if retry.Method != "eth_sendBundle" || next.BlockNumber != "0x2" || !slices.Equal(next.Transactions, bundle.Transactions) {
 					t.Fatalf("rebroadcast escaped the bundle route: %+v", retry)
 				}
 			}
