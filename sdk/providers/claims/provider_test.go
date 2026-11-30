@@ -53,6 +53,37 @@ func (c *chain) CallContract(_ context.Context, msg ethereum.CallMsg, block *big
 	}
 	n := int64(0)
 	switch m.Name {
+	case "requestsOf":
+		if *msg.To != mellowRedeemQueue || args[0] != common.HexToAddress("0xa1") {
+			c.t.Fatal("Mellow read must use the bound queue and account")
+		}
+		offset, limit := args[1].(*big.Int).Int64(), args[2].(*big.Int).Int64()
+		if limit != 32 {
+			c.t.Fatalf("wrong Mellow page size: %d", limit)
+		}
+		rows := []nativeclaims.Struct1{}
+		switch offset {
+		case 0:
+			for i := int64(1); i <= limit; i++ {
+				// The price is already fixed, but the queue cannot pay yet.
+				rows = append(rows, nativeclaims.Struct1{Timestamp: big.NewInt(i), Shares: big.NewInt(100), Assets: big.NewInt(10)})
+			}
+		case limit:
+			if c.ready {
+				rows = append(rows, nativeclaims.Struct1{Timestamp: big.NewInt(90), Shares: big.NewInt(100), Assets: big.NewInt(10), IsClaimable: true})
+			}
+		default:
+			c.t.Fatalf("unexpected Mellow page offset: %d", offset)
+		}
+		return m.Outputs.Pack(rows)
+	case "claim":
+		if msg.From != common.HexToAddress("0xa1") || *msg.To != mellowRedeemQueue || args[0] != msg.From {
+			c.t.Fatal("Mellow preflight changed the account or queue")
+		}
+		if ids := args[1].([]uint32); len(ids) != 1 || ids[0] != 90 || !c.ready {
+			c.t.Fatalf("preflight attempted an unfunded Mellow claim: %v", ids)
+		}
+		return m.Outputs.Pack(big.NewInt(10))
 	case "deposit", "mint", "withdraw", "redeem", "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequest0", "claimWithdrawRequest", "claimInstantWithdrawRequest", "claimDepositEscrow", "claimRedeemEscrow", "claimCancelDepositRequest", "claimCancelRedeemRequest":
 		if msg.From != common.HexToAddress("0xa1") {
 			c.t.Fatal("native preflight sender differs from account")
@@ -131,13 +162,19 @@ func fixture(t *testing.T, name string, args ...any) (provider.Snapshot, recipes
 		t.Fatal(err)
 	}
 	mask := make([]byte, len(data))
+	target := common.HexToAddress("0x50")
 	switch name {
+	case "claim":
+		target = mellowRedeemQueue
+		for i := 128; i < len(mask); i++ {
+			mask[i] = 255
+		}
 	case "deposit", "mint", "withdraw", "redeem", "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequestForEpoch":
 		for i := 4; i < 36; i++ {
 			mask[i] = 255
 		}
 	}
-	leaf := recipes.Leaf{Target: common.HexToAddress("0x50"), Value: new(big.Int), Data: data, DataMask: mask}
+	leaf := recipes.Leaf{Target: target, Value: new(big.Int), Data: data, DataMask: mask}
 	leaf.Hash, err = recipes.HashLeaf(leaf)
 	if err != nil {
 		t.Fatal(err)
@@ -157,6 +194,32 @@ func fixture(t *testing.T, name string, args ...any) (provider.Snapshot, recipes
 	s := provider.Snapshot{ChainID: big.NewInt(1), BlockNumber: big.NewInt(12), Account: common.HexToAddress("0xa1"), Timestamp: 100}
 	return s, r, &recipes.Tree{Root: leaf.Hash, Leaves: []recipes.Leaf{leaf}}
 }
+func TestMellowClaimsOnlyFundedOwnedRequests(t *testing.T) {
+	account := common.HexToAddress("0xa1")
+	s, recipe, tree := fixture(t, "claim", account, []uint32{0})
+	p := &Provider{&chain{t: t}}
+	req, err := p.RecipeRequirements(s, recipe, tree)
+	if err != nil || len(req.Actions) != 1 {
+		t.Fatalf("expected one authorized Mellow action, got %+v: %v", req, err)
+	}
+	if _, err := p.PrepareRecipe(context.Background(), s, recipe, tree, nil); !errors.Is(err, provider.ErrNotReady) {
+		t.Fatalf("priced but unfunded rows must be deferred: %v", err)
+	}
+	p.chain = &chain{t: t, ready: true}
+	out, err := p.PrepareRecipe(context.Background(), s, recipe, tree, nil)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("expected one funded Mellow claim, got %d: %v", len(out), err)
+	}
+	want, err := contractABI.Pack("claim", account, []uint32{90})
+	if err != nil || !bytes.Equal(out[0].Actions[req.Actions[0]], want) {
+		t.Fatalf("claim calldata differs from the funded timestamp: %v", err)
+	}
+	_, recipe, tree = fixture(t, "claim", common.HexToAddress("0xa2"), []uint32{0})
+	if _, err := p.PrepareRecipe(context.Background(), s, recipe, tree, nil); err == nil {
+		t.Fatal("a claim to a different receiver was accepted")
+	}
+}
+
 func TestSelectsReadyParetoEpoch(t *testing.T) {
 	for _, method := range []string{"claimDepositRequest", "claimWithdrawRequestForEpoch"} {
 		t.Run(method, func(t *testing.T) {

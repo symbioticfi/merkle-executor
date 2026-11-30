@@ -21,6 +21,9 @@ import (
 )
 
 var contractABI = nativeclaims.NewNativeClaims().GetABI()
+var mellowRedeemQueue = common.HexToAddress("0xf56ab6dbafe193f505837c4ba3e9ec605498db64")
+
+const mellowTimestampWord = 100
 
 type Provider struct{ chain provider.Reader }
 type candidate struct {
@@ -85,6 +88,16 @@ func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 		name = "claimWithdrawRequestForEpoch"
 	}
 	switch name {
+	case "claim":
+		if a.Leaf.Target != mellowRedeemQueue || len(a.Leaf.Data) != 132 {
+			return candidate{}, false, nil
+		}
+		if err := a.Pinned(0, 128); err != nil {
+			return candidate{}, false, err
+		}
+		if !bytes.Equal(a.Leaf.DataMask[128:], []byte{255, 255, 255, 255}) {
+			return candidate{}, false, errors.New("invalid Mellow timestamp mask")
+		}
 	case "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequestForEpoch", "claimWithdrawRequest", "claimInstantWithdrawRequest", "claimDepositEscrow", "claimRedeemEscrow", "claimCancelDepositRequest", "claimCancelRedeemRequest":
 	case "deposit", "mint", "withdraw", "redeem":
 		if err := a.Pinned(36, len(a.Leaf.Data)-36); err != nil {
@@ -99,6 +112,9 @@ func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 	args, err := m.Inputs.Unpack(a.Leaf.Data[4:])
 	if err != nil {
 		return candidate{}, false, err
+	}
+	if name == "claim" && len(args[1].([]uint32)) != 1 {
+		return candidate{}, false, errors.New("Mellow claim requires a single timestamp")
 	}
 	return candidate{a.Key, a.Leaf.Target, a.Leaf.Data, a.Leaf.DataMask, name, args}, true, nil
 }
@@ -138,10 +154,14 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	for _, id := range ids {
 		data := bytes.Clone(c.Data)
 		if id != nil {
-			if len(data) < 36 {
+			offset := 4
+			if c.method == "claim" {
+				offset = mellowTimestampWord
+			}
+			if len(data) < offset+32 {
 				return nil, errors.New("claim argument exceeds calldata")
 			}
-			id.FillBytes(data[4:36])
+			id.FillBytes(data[offset : offset+32])
 		}
 		allowed := true
 		for i := range data {
@@ -214,6 +234,8 @@ func (p *Provider) number(ctx context.Context, s provider.Snapshot, target commo
 }
 func (p *Provider) ready(ctx context.Context, s provider.Snapshot, c candidate) ([]*big.Int, bool, error) {
 	switch c.method {
+	case "claim":
+		return p.mellow(ctx, s, c)
 	case "deposit", "mint", "withdraw", "redeem":
 		entitlement := "claimableDepositRequest"
 		if c.method == "withdraw" || c.method == "redeem" {

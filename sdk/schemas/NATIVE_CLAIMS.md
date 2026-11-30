@@ -4,7 +4,7 @@
 interface or deployment catalogue. `hack/generate-bindings.sh` generates
 `bindings/nativeclaims/NativeClaims.go` with go-ethereum 1.17.10 `abigen --v2`.
 The selected JSON SHA-256 is
-`993e6575bc806806cb46eb9a7542b2389a7c39ff7d9553757b2521b4f8513f98`.
+`b43386b242d323421a0fbd2b13b07207bd99e9c2d3c4b894c3caac95cd9a7939`.
 
 ## Sources
 
@@ -38,6 +38,11 @@ The following source interfaces were checked on 2026-11-08:
   two-argument `deposit`/`mint` and three-argument `withdraw`/`redeem`.
   Cancellation claim return values follow this implementation's uint256-returning
   interface; the provider does not decode native claim return data.
+
+- Mellow's verified Ethereum [RedeemQueue implementation](https://eth.blockscout.com/address/0x000000000c139266BA06170Ed1DeacA6d11903c1?tab=contract)
+  supplies `requestsOf(address,uint256,uint256)` and `claim(address,uint32[])`.
+  For proUSDneutr the receiver and one-element array are committed. The keeper
+  supplies a timestamp only when that owned request reports `isClaimable`.
 
 ## Deliberate limits and evidence
 
