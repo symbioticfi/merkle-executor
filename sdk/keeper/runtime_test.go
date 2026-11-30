@@ -87,6 +87,50 @@ type immediateSender struct {
 	afterPoll   func()
 }
 
+type runtimeExecutionTicket struct{ runtimeSender }
+
+func (*runtimeExecutionTicket) Signed() bool { return true }
+
+type runtimeGroupSender struct {
+	runtimeSender
+	group   []transaction.ExecutionRequest
+	tickets []*runtimeExecutionTicket
+}
+
+func (s *runtimeGroupSender) SubmitGroup(_ context.Context, requests []transaction.ExecutionRequest) ([]transaction.ExecutionTicket, error) {
+	s.group = append(s.group, requests...)
+	tickets := make([]transaction.ExecutionTicket, len(requests))
+	for i := range tickets {
+		ticket := &runtimeExecutionTicket{runtimeSender{busy: true}}
+		s.tickets = append(s.tickets, ticket)
+		tickets[i] = ticket
+	}
+	return tickets, nil
+}
+
+func TestKeeperGroupsIndependentExecutorsAndSettlesEachReceipt(t *testing.T) {
+	k, planner, _ := runtimeHarness(t)
+	addRuntimeStrategy(t, k, planner, "two", 0x11, 0x21)
+	firstAccount := common.HexToAddress(k.Strategies[0].Config.Account)
+	addRuntimeStrategy(t, k, planner, "same account", firstAccount[0], 0x22)
+	k.Strategies[2].Config.Account = firstAccount.Hex()
+	sender := &runtimeGroupSender{}
+	k.Sender = sender
+	if err := k.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.group) != 2 || len(sender.requests) != 0 {
+		t.Fatalf("expected two independent envelopes in one submission, got %d grouped and %d single", len(sender.group), len(sender.requests))
+	}
+	sender.tickets[1].result = confirmedResult()
+	if err := k.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !k.Pending() || !sender.tickets[0].Busy() || sender.tickets[1].Busy() || k.next["two"].IsZero() {
+		t.Fatal("settling the second envelope disturbed the first")
+	}
+}
+
 func (s *immediateSender) Submit(ctx context.Context, request transaction.ExecutionRequest) error {
 	err := s.runtimeSender.Submit(ctx, request)
 	s.result = confirmedResult()

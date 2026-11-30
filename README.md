@@ -25,10 +25,8 @@ bin/merkle-executor run --config config/example.yaml
 Simulation is the default and needs no key. Send mode requires a finite positive
 `txManager.maxFeeGwei` and a private key supplied through `signer.keyEnv` (default
 `MERKLE_EXECUTOR_PRIVATE_KEY`). YAML contains environment variable names, never
-secret values. Read and write RPC endpoints must be HTTP(S) on the configured
-chain. Set every environment variable referenced by these URLs to a nonempty value.
-Omit `chain.writeRpcUrl` to use the read endpoint for submission. Redirects are
-refused. Executor accounts and their common caller are
+secret values. Set `chain.rpcUrl` to an HTTP(S) endpoint on the configured
+chain. Set referenced environment variables to nonempty values. Executor accounts and their common caller are
 validated at startup. `signer.address` defaults to that caller; set it to the
 keeper EOA when the caller is an AccessManager. The signing key must match this
 address, and forwarding requires an immediate grant for the selected function.
@@ -66,14 +64,22 @@ executor per transaction, preserving same-executor multicalls. It verifies numer
 permissions and the exact final unchanged-code transaction. Oversized execution
 lists are packed into a verified prefix; remaining work stays eligible for later
 cycles. Native repetition uses bounded growth probes rather than scanning every
-prefix length.
+prefix length. Send mode can submit separate envelopes for independent accounts
+with consecutive nonces and tracks each envelope's receipt independently.
 
 Planning and signing share `txManager.maxGas` (default 16,777,216), bounded also
 by the fresh block gas limit. Set an explicit YAML budget for other chain limits.
 The sender estimates gas, applies bounded EIP-1559 fees and checks a fresh
 sending-endpoint balance against the final maximum gas cost before signing.
-The sending endpoint must serve `eth_getBalance`; invalid, unavailable or
+The read RPC must serve `eth_getBalance`; invalid, unavailable or
 insufficient funding leaves no signed transaction or active nonce ownership.
+Send mode checks for access-list gas savings. On Ethereum mainnet, it sends
+next-block bundles through the SDK's built-in builder network. A fresh standalone
+send without a business deadline or fixed target also gets one attempt through
+Flashbots Protect Fast and MEV Blocker Fast. Flashbots is capped at two eligible
+blocks. MEV Blocker Fast has no block cap field. Set `chain.bundleRelayUrls` to
+use an explicit route list. `chain.bundleAuthKeyEnv` can supply a persistent
+authentication identity separate from the transaction signer.
 Each solver process configures its own signer. Both services reuse the SDK
 transaction lifecycle for nonce admission, fees, signing and receipts. Solver
 orchestration and providers select existing orders or claims. Signed recipe work stays owned in RAM until canonical confirmation.

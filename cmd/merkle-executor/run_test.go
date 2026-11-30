@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/go-errors/errors"
 	"github.com/go-logr/logr"
 
@@ -244,6 +245,35 @@ func serviceTransaction(t *testing.T, ctx context.Context, client *ethclient.Cli
 	}
 	t.Fatalf("missing local transaction for caller %s nonce %d", caller, nonce)
 	return nil
+}
+
+type localBundleRPC struct{ anvil *ethclient.Client }
+
+func (r localBundleRPC) SendBundle(ctx context.Context, bundle struct {
+	Transactions []hexutil.Bytes `json:"txs"`
+}) (common.Hash, error) {
+	for _, raw := range bundle.Transactions {
+		var tx types.Transaction
+		if err := tx.UnmarshalBinary(raw); err != nil {
+			return common.Hash{}, err
+		}
+		if err := r.anvil.SendTransaction(ctx, &tx); err != nil {
+			return common.Hash{}, err
+		}
+	}
+	return common.Hash{1}, nil
+}
+
+func localBundleRelay(t *testing.T, client *ethclient.Client) string {
+	t.Helper()
+	relay := rpc.NewServer()
+	if err := relay.RegisterName("eth", localBundleRPC{client}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(relay)
+	t.Cleanup(relay.Stop)
+	t.Cleanup(server.Close)
+	return server.URL
 }
 
 func serviceKeeper(t *testing.T, ctx context.Context, path string, client *http.Client) *keeper.Keeper {
