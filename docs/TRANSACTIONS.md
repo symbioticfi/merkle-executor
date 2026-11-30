@@ -91,6 +91,13 @@ an automatic target is resubmitted as the head advances, with consecutive
 nonces kept together. An explicit target expires at its chosen block and time. A relay acknowledgment never settles the transaction.
 Canonical receipts settle each signed transaction independently.
 
+The built-in mainnet routes also submit fresh standalone sends without a
+business deadline or fixed target to Flashbots Protect Fast and MEV Blocker
+Fast. Flashbots receives the second eligible block as its maximum. MEV Blocker
+Fast has no advertised expiration field, so the SDK makes one submission and
+keeps tracking it until canonical settlement. Later attempts use block-targeted
+bundles. An explicitly configured relay list is the entire route set.
+
 `BundleRouter.StagePreview` restricts early delivery to an exact Ethereum slot
 on builders that support ordered replacements. A preview handle can withdraw
 or finalize that submission with the same nonces and an increasing replacement

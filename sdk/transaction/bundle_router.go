@@ -33,10 +33,11 @@ type bundleSubmission struct {
 // BundleRouter delivers signed bundles over independent builder routes and
 // reuses connections. It starts network work only when called by a host.
 type BundleRouter struct {
-	chainID uint64
-	routes  []builderRoute
-	client  *http.Client
-	key     *ecdsa.PrivateKey
+	chainID             uint64
+	routes              []builderRoute
+	client              *http.Client
+	key                 *ecdsa.PrivateKey
+	privateTransactions bool
 
 	mu        sync.Mutex
 	lastProbe time.Time
@@ -73,7 +74,8 @@ func NewBundleRouter(chainID uint64, endpoints []string, authKeyHex string) (*Bu
 	}
 	return &BundleRouter{
 		chainID: chainID, routes: routes, key: key, samples: make(map[string][]routeSample),
-		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		privateTransactions: chainID == 1 && endpoints == nil,
+		client:              &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
 
@@ -89,11 +91,19 @@ func requiresBundleAuth(routes []builderRoute) bool {
 // Broadcast submits the same signed bytes to the routes that support the
 // request's target. An acknowledgment is transport evidence only.
 func (r *BundleRouter) Broadcast(ctx context.Context, txs []*types.Transaction, target BundleTarget) error {
+	return r.broadcast(ctx, txs, target, false)
+}
+
+func (r *BundleRouter) broadcast(ctx context.Context, txs []*types.Transaction, target BundleTarget, private bool) error {
 	raw, err := r.rawTransactions(txs)
 	if err != nil {
 		return err
 	}
-	return r.dispatch(ctx, target, r.submissions(raw, target, bundleFinal, [32]byte{}, 0), false)
+	bundles := r.submissions(raw, target, bundleFinal, [32]byte{}, 0)
+	if private && r.privateTransactions && len(raw) == 1 && target.Earliest.IsZero() && target.BlockNumber+1 != 0 {
+		return r.dispatch(ctx, target, bundles, false, r.privateSubmissions(raw[0], target.BlockNumber+1)...)
+	}
+	return r.dispatch(ctx, target, bundles, false)
 }
 
 func (r *BundleRouter) rawTransactions(txs []*types.Transaction) ([]string, error) {
@@ -182,7 +192,7 @@ func replacementUUID(seed [32]byte, venue string) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", hash[:4], hash[4:6], hash[6:8], hash[8:10], hash[10:16])
 }
 
-func (r *BundleRouter) dispatch(ctx context.Context, target BundleTarget, submissions []bundleSubmission, requireAll bool) error {
+func (r *BundleRouter) dispatch(ctx context.Context, target BundleTarget, submissions []bundleSubmission, requireAll bool, private ...func(context.Context) bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -199,16 +209,23 @@ func (r *BundleRouter) dispatch(ctx context.Context, target BundleTarget, submis
 	if !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}
-	results := make(chan bool, len(submissions))
-	for _, submission := range submissions {
+	count := len(submissions) + len(private)
+	results := make(chan bool, count)
+	start := func(attempt func(context.Context) bool) {
 		go func() {
 			send, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 			defer cancel()
-			results <- r.sendToBuilder(send, submission)
+			results <- attempt(send)
 		}()
 	}
+	for _, submission := range submissions {
+		start(func(ctx context.Context) bool { return r.sendToBuilder(ctx, submission) })
+	}
+	for _, attempt := range private {
+		start(attempt)
+	}
 	missed := false
-	for range submissions {
+	for range count {
 		select {
 		case ok := <-results:
 			if ok && !requireAll {
