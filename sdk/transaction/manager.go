@@ -47,11 +47,20 @@ type Config struct {
 	ShutdownTimeout     time.Duration
 }
 
+// FeeHistoryPolicy selects the lower median reward over the requested blocks.
+// A zero BlockCount uses the manager's default policy.
+type FeeHistoryPolicy struct {
+	BlockCount        uint64
+	RewardPercentile  float64
+	MaxPriorityFeeWei uint64
+}
+
 type Request struct {
-	To           common.Address
-	Data         []byte
-	Deadline     time.Time
-	MaxFeePerGas *big.Int
+	To               common.Address
+	Data             []byte
+	Deadline         time.Time
+	MaxFeePerGas     *big.Int
+	FeeHistoryPolicy FeeHistoryPolicy
 	// Obsolete reports business invalidity; errors preserve the signed lifecycle.
 	Obsolete func(context.Context) (bool, error)
 	Label    string
@@ -742,18 +751,11 @@ func (m *Manager) price(ctx context.Context, req Request, floor fees) (fees, *ty
 	if header == nil || header.Number == nil || !header.Number.IsUint64() || !uint256(header.BaseFee) || header.GasLimit == 0 {
 		return fees{}, nil, errors.New("invalid EIP-1559 fee header")
 	}
-	history, err := m.backend.FeeHistory(ctx, 1, header.Number, []float64{50})
+	tip, base, err := m.feeHistory(ctx, header, req.FeeHistoryPolicy)
 	if err != nil {
-		return fees{}, nil, protocolio.Failure("read transaction fee", err)
+		return fees{}, nil, err
 	}
-	if history == nil || len(history.Reward) != 1 || len(history.Reward[0]) != 1 || !uint256(history.Reward[0][0]) {
-		return fees{}, nil, errors.New("invalid transaction fee reward")
-	}
-	tip := new(big.Int).Set(history.Reward[0][0])
-	if tip.Sign() == 0 {
-		tip.SetInt64(1)
-	}
-	cap := new(big.Int).Add(new(big.Int).Mul(header.BaseFee, big.NewInt(2)), tip)
+	cap := new(big.Int).Add(new(big.Int).Mul(base, big.NewInt(2)), tip)
 	limit := new(big.Int).Set(m.feeLimit)
 	if req.MaxFeePerGas != nil && req.MaxFeePerGas.Cmp(limit) < 0 {
 		limit.Set(req.MaxFeePerGas)
@@ -769,7 +771,7 @@ func (m *Manager) price(ctx context.Context, req Request, floor fees) (fees, *ty
 			cap = n
 		}
 	}
-	minimum := new(big.Int).Add(header.BaseFee, tip)
+	minimum := new(big.Int).Add(base, tip)
 	if !uint256(cap) || minimum.Cmp(limit) > 0 || floor.cap != nil && cap.Cmp(limit) > 0 {
 		return fees{}, nil, ErrFeeLimitReached
 	}

@@ -33,7 +33,11 @@ responses. Failures after signing never erase that identity.
 `Config.MaxGas` defaults to 16,777,216 and is also bounded by the fresh block gas
 limit. Hosts give the same budget to planning and signing. Fees use recent market
 tips and a cap of twice the base fee plus tip, bounded by `MaxFeeGwei` and any
-stricter request cap. `MaxFeePerGas` exposes the same pricing for solver economics.
+stricter request cap. `MaxFeePerGas` exposes the default pricing for solver economics.
+A request can set `FeeHistoryPolicy` to select a lookback window and reward
+percentile. The policy takes the lower median of the per-block rewards, with a
+1 wei minimum and the configured maximum initial tip. It uses the history's
+next-block base fee when calculating the initial fee cap.
 Replacements use `ReplacementInterval` as their normal cadence and wait for
 chain-head progress. Both fee fields increase by at least 12.5% over accepted
 fees, with fresh gas and funding checks. Rejected candidates do not raise the
