@@ -8,7 +8,7 @@ The selected JSON SHA-256 is
 
 ## Sources
 
-The following source interfaces were checked on 2026-11-08:
+The following source interfaces establish the supported ABI:
 
 - Adapters [`9fb87aaed7f3dc890f41789c3595b67e5de9ffc3`](https://github.com/symbioticfi/adapters/tree/9fb87aaed7f3dc890f41789c3595b67e5de9ffc3):
   `src/interfaces/ll-adapter/noon/INoonWithdrawalHandler.sol` supplies
