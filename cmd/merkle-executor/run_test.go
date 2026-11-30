@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/go-errors/errors"
 	"github.com/go-logr/logr"
 
@@ -246,36 +247,31 @@ func serviceTransaction(t *testing.T, ctx context.Context, client *ethclient.Cli
 	return nil
 }
 
+type localBundleRPC struct{ anvil *ethclient.Client }
+
+func (r localBundleRPC) SendBundle(ctx context.Context, bundle struct {
+	Transactions []hexutil.Bytes `json:"txs"`
+}) (common.Hash, error) {
+	for _, raw := range bundle.Transactions {
+		var tx types.Transaction
+		if err := tx.UnmarshalBinary(raw); err != nil {
+			return common.Hash{}, err
+		}
+		if err := r.anvil.SendTransaction(ctx, &tx); err != nil {
+			return common.Hash{}, err
+		}
+	}
+	return common.Hash{1}, nil
+}
+
 func localBundleRelay(t *testing.T, client *ethclient.Client) string {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Method string `json:"method"`
-			Params [1]struct {
-				Transactions []hexutil.Bytes `json:"txs"`
-			} `json:"params"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid request", http.StatusBadRequest)
-			return
-		}
-		if req.Method == "web3_clientVersion" {
-			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"mock-builder"}`)
-			return
-		}
-		if req.Method != "eth_sendBundle" || len(req.Params[0].Transactions) == 0 {
-			http.Error(w, "invalid bundle", http.StatusBadRequest)
-			return
-		}
-		for _, raw := range req.Params[0].Transactions {
-			var tx types.Transaction
-			if err := tx.UnmarshalBinary(raw); err != nil || client.SendTransaction(r.Context(), &tx) != nil {
-				http.Error(w, "Anvil rejected the transaction", http.StatusBadRequest)
-				return
-			}
-		}
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x0100000000000000000000000000000000000000000000000000000000000000"}}`)
-	}))
+	relay := rpc.NewServer()
+	if err := relay.RegisterName("eth", localBundleRPC{client}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(relay)
+	t.Cleanup(relay.Stop)
 	t.Cleanup(server.Close)
 	return server.URL
 }

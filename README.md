@@ -25,10 +25,8 @@ bin/merkle-executor run --config config/example.yaml
 Simulation is the default and needs no key. Send mode requires a finite positive
 `txManager.maxFeeGwei` and a private key supplied through `signer.keyEnv` (default
 `MERKLE_EXECUTOR_PRIVATE_KEY`). YAML contains environment variable names, never
-secret values. Read and write RPC endpoints must be HTTP(S) on the configured
-chain. Set every environment variable referenced by these URLs to a nonempty value.
-Set `chain.rpcUrl` for read traffic and submission on chains without a bundle router. Redirects are
-refused. Executor accounts and their common caller are
+secret values. Set `chain.rpcUrl` to an HTTP(S) endpoint on the configured
+chain. Set referenced environment variables to nonempty values. Executor accounts and their common caller are
 validated at startup. `signer.address` defaults to that caller; set it to the
 keeper EOA when the caller is an AccessManager. The signing key must match this
 address, and forwarding requires an immediate grant for the selected function.
