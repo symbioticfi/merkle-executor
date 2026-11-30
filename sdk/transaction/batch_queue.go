@@ -26,10 +26,22 @@ func (m *Manager) SendPrepared(ctx context.Context, prepare func(context.Context
 // Multiple requests require a submission cutoff and individual confirmation
 // deadlines. Results are returned in request order with individual receipts.
 func (m *Manager) SendPreparedGroup(ctx context.Context, prepare func(context.Context) ([]Request, time.Time, error)) ([]<-chan Result, error) {
+	works, err := m.sendPreparedGroup(ctx, false, prepare)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]<-chan Result, len(works))
+	for i, w := range works {
+		results[i] = w.results
+	}
+	return results, nil
+}
+
+func (m *Manager) sendPreparedGroup(ctx context.Context, strict bool, prepare func(context.Context) ([]Request, time.Time, error)) ([]*work, error) {
 	if !m.initialized.Load() {
 		return nil, errors.New("transaction manager is not initialized")
 	}
-	if err := m.reserveSlot(ctx, false); err != nil {
+	if err := m.reserveSlot(ctx, strict); err != nil {
 		return nil, err
 	}
 	admitted := false
@@ -53,9 +65,8 @@ func (m *Manager) SendPreparedGroup(ctx context.Context, prepare func(context.Co
 	}
 	cutoff := submitBy
 	works := make([]*work, len(requests))
-	results := make([]<-chan Result, len(requests))
 	for i, req := range requests {
-		if len(requests) > 1 && req.Deadline.IsZero() {
+		if !strict && len(requests) > 1 && req.Deadline.IsZero() {
 			return nil, errors.New("same-block transactions require confirmation deadlines")
 		}
 		if err := m.validateRequest(req); err != nil {
@@ -64,8 +75,7 @@ func (m *Manager) SendPreparedGroup(ctx context.Context, prepare func(context.Co
 		if !req.Deadline.IsZero() && (cutoff.IsZero() || req.Deadline.Before(cutoff)) {
 			cutoff = req.Deadline
 		}
-		works[i] = newWork(ctx, req, false)
-		results[i] = works[i].results
+		works[i] = newWork(ctx, req, strict)
 	}
 	handoff, cancel := withOptionalDeadline(ctx, cutoff)
 	defer cancel()
@@ -80,7 +90,7 @@ func (m *Manager) SendPreparedGroup(ctx context.Context, prepare func(context.Co
 		return nil, err
 	}
 	admitted = true
-	return results, nil
+	return works, nil
 }
 
 func (m *Manager) waitForAttemptCapacity(ctx context.Context) error {

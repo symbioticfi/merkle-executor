@@ -626,16 +626,22 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	m.observe(receipts)
 	stopReceipts()
 	for _, w := range m.group {
-		if !w.finished && !time.Now().Before(w.req.Deadline) {
+		if !w.strict && !w.finished && !time.Now().Before(w.req.Deadline) {
 			m.finish(w, context.DeadlineExceeded, nil)
 		}
 	}
-	if m.current == nil {
+	w := m.current
+	if w == nil && len(m.group) != 0 && m.pending != nil {
+		head := m.pending.attempts[0].work
+		if head.strict && !head.finished && (head.req.Deadline.IsZero() || time.Now().Before(head.req.Deadline)) {
+			w = head
+		}
+	}
+	if w == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	w := m.current
 	if !w.req.Deadline.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, w.req.Deadline)

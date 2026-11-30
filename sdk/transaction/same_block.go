@@ -25,6 +25,7 @@ func (m *Manager) initialGroup(ctx context.Context, first *work) {
 		// rules for the head and leave the other requests eligible for a new window.
 		for _, w := range members[1:] {
 			w.results <- Result{Err: ErrBusy, NotAdmitted: true}
+			w.readyOnce.Do(func() { close(w.ready) })
 		}
 		m.current = first
 		m.Metrics.begin(first.req)
@@ -62,7 +63,11 @@ func (m *Manager) initialGroup(ctx context.Context, first *work) {
 	m.mu.Lock()
 	m.floor = m.pending.accepted
 	m.mu.Unlock()
-	m.broadcastGroup(ctx, members, txs)
+	err = m.broadcastGroup(ctx, members, txs)
+	for _, p := range nonces {
+		p.lastReplacement, p.lastBroadcast = time.Now(), time.Now()
+		p.retryBroadcast = err != nil
+	}
 }
 
 func (m *Manager) prepareGroup(ctx context.Context, members []*work) ([]*types.Transaction, error) {
@@ -128,7 +133,7 @@ func (m *Manager) groupNonce(ctx context.Context) (uint64, error) {
 	return mined, nil
 }
 
-func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*types.Transaction) {
+func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*types.Transaction) error {
 	primary := func(ctx context.Context) error {
 		var last error
 		for i, tx := range txs {
@@ -158,4 +163,5 @@ func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*ty
 			m.report(w, err)
 		}
 	}
+	return err
 }
