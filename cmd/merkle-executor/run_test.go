@@ -246,6 +246,40 @@ func serviceTransaction(t *testing.T, ctx context.Context, client *ethclient.Cli
 	return nil
 }
 
+func localBundleRelay(t *testing.T, client *ethclient.Client) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+			Params [1]struct {
+				Transactions []hexutil.Bytes `json:"txs"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if req.Method == "web3_clientVersion" {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":"mock-builder"}`)
+			return
+		}
+		if req.Method != "eth_sendBundle" || len(req.Params[0].Transactions) == 0 {
+			http.Error(w, "invalid bundle", http.StatusBadRequest)
+			return
+		}
+		for _, raw := range req.Params[0].Transactions {
+			var tx types.Transaction
+			if err := tx.UnmarshalBinary(raw); err != nil || client.SendTransaction(r.Context(), &tx) != nil {
+				http.Error(w, "Anvil rejected the transaction", http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0x0100000000000000000000000000000000000000000000000000000000000000"}}`)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
 func serviceKeeper(t *testing.T, ctx context.Context, path string, client *http.Client) *keeper.Keeper {
 	t.Helper()
 	env, err := openEnvironment(ctx, path, client)
