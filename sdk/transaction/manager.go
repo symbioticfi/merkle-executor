@@ -39,15 +39,13 @@ const DefaultMaxGas = params.MaxTxGas
 const maxAttempts = 256 // Fail closed rather than evict any signed identity at an unresolved nonce.
 
 type Config struct {
-	MaxFeeGwei           float64
-	MaxGas               uint64
-	Confirmations        uint64
-	PollInterval         time.Duration
-	ReplacementInterval  time.Duration
-	ShutdownTimeout      time.Duration
-	BroadcastBundle      BundleBroadcaster
-	BroadcastBundleGroup BundleGroupBroadcaster
-	BundleRouter         *BundleRouter
+	MaxFeeGwei          float64
+	MaxGas              uint64
+	Confirmations       uint64
+	PollInterval        time.Duration
+	ReplacementInterval time.Duration
+	ShutdownTimeout     time.Duration
+	BundleRouter        *BundleRouter
 }
 
 // FeeHistoryPolicy selects the lower median reward over the requested blocks.
@@ -126,6 +124,7 @@ type pendingNonce struct {
 	accepted         fees
 	lastReplacement  time.Time
 	lastBroadcast    time.Time
+	lastBundleBlock  uint64
 	retryBroadcast   bool
 	receiptCursor    int
 	observedAttempts int
@@ -253,6 +252,10 @@ func (m *Manager) validateRequest(req Request) error {
 	}
 	if !req.Deadline.IsZero() && !time.Now().Before(req.Deadline) {
 		return context.DeadlineExceeded
+	}
+	if m.cfg.BundleRouter != nil && req.Bundle.BlockNumber != 0 &&
+		(req.Bundle.Earliest.After(req.Bundle.Latest) || !time.Now().Before(req.Bundle.Latest)) {
+		return errors.New("invalid or expired bundle window")
 	}
 	if req.MaxFeePerGas != nil && (!uint256(req.MaxFeePerGas) || req.MaxFeePerGas.Sign() == 0) {
 		return errors.New("invalid request fee ceiling")
@@ -461,6 +464,7 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 		req.Bundle = m.automaticBundleTarget(ctx, w.signedHead, req.Deadline)
 	}
 	err = m.broadcast(ctx, tx, req, "initial")
+	m.pending.lastBundleBlock = req.Bundle.BlockNumber
 	if !definiteRejection(err) {
 		m.accept(tx)
 	}
@@ -480,6 +484,9 @@ func (m *Manager) invalid(ctx context.Context, w *work) error {
 		return err
 	}
 	if !w.req.Deadline.IsZero() && !time.Now().Before(w.req.Deadline) {
+		return context.DeadlineExceeded
+	}
+	if m.cfg.BundleRouter != nil && w.req.Bundle.BlockNumber != 0 && !time.Now().Before(w.req.Bundle.Latest) {
 		return context.DeadlineExceeded
 	}
 	if w.req.Obsolete != nil {
@@ -531,6 +538,9 @@ func (m *Manager) buildUnsigned(ctx context.Context, w *work, nonce uint64, floo
 	gas, priced, head, list, err := m.quote(ctx, w.req, floor)
 	if err != nil {
 		return nil, 0, err
+	}
+	if target := w.req.Bundle.BlockNumber; m.cfg.BundleRouter != nil && target != 0 && target <= head {
+		return nil, 0, errors.New("bundle target block has passed")
 	}
 	return types.NewTx(&types.DynamicFeeTx{ChainID: m.chainID, Nonce: nonce, To: &w.req.To, Data: w.req.Data, Gas: gas, GasTipCap: priced.tip, GasFeeCap: priced.cap, AccessList: list}), head, nil
 }
@@ -639,7 +649,7 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	w := m.current
 	if w == nil && len(m.group) != 0 && m.pending != nil {
 		head := m.pending.attempts[0].work
-		if head.strict && !head.finished && (head.req.Deadline.IsZero() || time.Now().Before(head.req.Deadline)) {
+		if (head.strict || m.cfg.BundleRouter != nil) && !head.finished && (head.req.Deadline.IsZero() || time.Now().Before(head.req.Deadline)) {
 			w = head
 		}
 	}
@@ -682,14 +692,29 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 		return
 	}
 	kind := "rebroadcast"
-	if replace && time.Since(m.pending.lastReplacement) >= m.cfg.ReplacementInterval {
-		m.pending.lastReplacement = time.Now()
-		header, err := m.backend.HeaderByNumber(ctx, nil)
+	replaceDue := replace && time.Since(m.pending.lastReplacement) >= m.cfg.ReplacementInterval
+	req := w.req
+	var head uint64
+	if replaceDue || m.cfg.BundleRouter != nil {
+		head, err = m.latestDeliveryHead(ctx)
 		if err != nil {
-			m.report(w, protocolio.Failure("read replacement head", err))
-		} else if header == nil || header.Number == nil || !header.Number.IsUint64() {
-			m.report(w, errors.New("invalid replacement head"))
-		} else if header.Number.Uint64() > w.signedHead {
+			m.report(w, err)
+			if m.cfg.BundleRouter != nil {
+				return
+			}
+		}
+	}
+	if m.cfg.BundleRouter != nil {
+		if req.Bundle.BlockNumber == 0 {
+			req.Bundle = m.automaticBundleTarget(ctx, head, req.Deadline)
+		}
+		if req.Bundle.BlockNumber <= head || !time.Now().Before(req.Bundle.Latest) {
+			return
+		}
+	}
+	if replaceDue {
+		m.pending.lastReplacement = time.Now()
+		if head > w.signedHead {
 			if len(m.pending.attempts) >= maxAttempts {
 				m.report(w, ErrBusy)
 			} else if tx, err := m.prepare(ctx, w, m.pending.nonce, m.pending.accepted); err != nil {
@@ -697,6 +722,9 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 			} else {
 				m.capture(w, tx)
 				latest, kind = tx, "replacement"
+				if m.cfg.BundleRouter != nil && w.req.Bundle.BlockNumber == 0 {
+					req.Bundle = m.automaticBundleTarget(ctx, w.signedHead, req.Deadline)
+				}
 			}
 		}
 	}
@@ -704,11 +732,17 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	if m.pending.retryBroadcast {
 		interval = min(interval, 5*time.Second)
 	}
-	if kind == "rebroadcast" && time.Since(m.pending.lastBroadcast) < interval {
+	newTarget := m.cfg.BundleRouter != nil && req.Bundle.BlockNumber != m.pending.lastBundleBlock
+	if kind == "rebroadcast" && !newTarget && time.Since(m.pending.lastBroadcast) < interval {
 		return
 	}
-	err = m.broadcast(ctx, latest, w.req, kind)
+	if m.cfg.BundleRouter != nil && len(m.future) > 0 {
+		err = m.rebroadcastBundleGroup(ctx, w, latest, req.Bundle, kind)
+	} else {
+		err = m.broadcast(ctx, latest, req, kind)
+	}
 	m.pending.lastBroadcast = time.Now()
+	m.pending.lastBundleBlock = req.Bundle.BlockNumber
 	m.pending.retryBroadcast = err != nil
 	if !definiteRejection(err) {
 		m.accept(latest)
@@ -956,25 +990,12 @@ func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Requ
 		return err
 	}
 	defer func() { m.Metrics.broadcast(req, kind, err) }()
-	if kind == "initial" && req.Bundle.BlockNumber != 0 && time.Now().Before(req.Bundle.Latest) {
-		send := m.cfg.BroadcastBundle
-		if send == nil {
-			send = m.bundleGroupBroadcaster().Single()
-		}
-		if send != nil {
-			return withRelay(ctx, req.Bundle,
-				func(ctx context.Context) error { return m.broadcastPrimary(ctx, tx) },
-				func(ctx context.Context) error { return send(ctx, tx, req.Bundle) },
-			)
-		}
+	if m.cfg.BundleRouter != nil {
+		return m.cfg.BundleRouter.Broadcast(ctx, []*types.Transaction{tx}, req.Bundle)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return m.broadcastPrimary(ctx, tx)
-}
-
-func (m *Manager) broadcastPrimary(ctx context.Context, tx *types.Transaction) error {
-	err := m.backend.SendTransaction(ctx, tx)
+	err = m.backend.SendTransaction(ctx, tx)
 	if err != nil {
 		message := strings.ToLower(err.Error())
 		if !strings.Contains(message, "already known") && !strings.Contains(message, "already imported") {

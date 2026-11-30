@@ -56,22 +56,12 @@ func (s *Sender) SubmitGroup(ctx context.Context, requests []ExecutionRequest) (
 	defer cancel()
 	works, err := s.manager.sendPreparedGroup(ctx, true, func(ctx context.Context) ([]Request, time.Time, error) {
 		cutoff, _ := ctx.Deadline()
-		target := BundleTarget{}
-		if s.manager.cfg.BundleRouter == nil && (s.manager.cfg.BroadcastBundle != nil || s.manager.cfg.BroadcastBundleGroup != nil) {
-			head, err := s.manager.backend.HeaderByNumber(ctx, nil)
-			if err != nil {
-				return nil, time.Time{}, err
-			}
-			if head == nil || head.Number == nil || !head.Number.IsUint64() || head.Number.Uint64()+1 == 0 {
-				return nil, time.Time{}, errors.New("invalid bundle target head")
-			}
-			target = BundleTarget{BlockNumber: head.Number.Uint64() + 1, Latest: cutoff}
-		}
+
 		txs := make([]Request, len(requests))
 		for i, req := range requests {
 			txs[i] = Request{
 				To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name,
-				OptimizeAccessList: true, Bundle: target,
+				OptimizeAccessList: true,
 			}
 		}
 		return txs, cutoff, nil

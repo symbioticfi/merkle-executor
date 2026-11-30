@@ -72,6 +72,14 @@ func (m *Manager) initialGroup(ctx context.Context, first *work) {
 }
 
 func (m *Manager) prepareGroup(ctx context.Context, members []*work) ([]*types.Transaction, error) {
+	if m.cfg.BundleRouter != nil {
+		target := members[0].req.Bundle
+		for _, w := range members[1:] {
+			if !sameBundleTarget(w.req.Bundle, target) {
+				return nil, errors.New("transaction group requires a shared bundle target")
+			}
+		}
+	}
 	first, err := m.groupNonce(ctx)
 	if err != nil {
 		return nil, err
@@ -135,44 +143,56 @@ func (m *Manager) groupNonce(ctx context.Context) (uint64, error) {
 }
 
 func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*types.Transaction) error {
-	primary := func(ctx context.Context) error {
+	if m.cfg.BundleRouter == nil {
 		var last error
 		for i, tx := range txs {
 			if err := m.broadcast(ctx, tx, members[i].req, "group"); err != nil {
+				m.report(members[i], err)
 				last = err
 			}
 		}
 		return last
 	}
 	target := members[0].req.Bundle
-	send := m.bundleGroupBroadcaster()
-	for _, w := range members[1:] {
-		next := w.req.Bundle
-		if target.BlockNumber != next.BlockNumber || !target.Earliest.Equal(next.Earliest) || !target.Latest.Equal(next.Latest) {
-			send = nil
-			break
-		}
-	}
-	if send != nil && target.BlockNumber == 0 {
-		head, deadline := members[0].signedHead, members[0].req.Deadline
+	if target.BlockNumber == 0 {
+		head := members[0].signedHead
 		for _, w := range members[1:] {
 			head = max(head, w.signedHead)
-			if end := w.req.Deadline; deadline.IsZero() || !end.IsZero() && end.Before(deadline) {
-				deadline = end
-			}
 		}
-		target = m.automaticBundleTarget(ctx, head, deadline)
+		target = m.automaticBundleTarget(ctx, head, time.Time{})
 	}
-	var err error
-	if send != nil && target.BlockNumber != 0 && time.Now().Before(target.Latest) {
-		err = withRelay(ctx, target, primary, func(ctx context.Context) error { return send(ctx, txs, target) })
-	} else {
-		err = primary(ctx)
-	}
-	if err != nil {
-		for _, w := range members {
+	err := m.cfg.BundleRouter.Broadcast(ctx, txs, target)
+	for _, w := range members {
+		w.owned.lastBundleBlock = target.BlockNumber
+		m.Metrics.broadcast(w.req, "group", err)
+		if err != nil {
 			m.report(w, err)
 		}
 	}
+	return err
+}
+
+func sameBundleTarget(a, b BundleTarget) bool {
+	return a.BlockNumber == b.BlockNumber && a.Earliest.Equal(b.Earliest) && a.Latest.Equal(b.Latest)
+}
+
+func (m *Manager) rebroadcastBundleGroup(ctx context.Context, head *work, tx *types.Transaction, target BundleTarget, kind string) error {
+	txs := []*types.Transaction{tx}
+	for _, pending := range m.future {
+		if pending.resolved || pending.nonce != tx.Nonce()+uint64(len(txs)) {
+			break
+		}
+		a := pending.attempts[len(pending.attempts)-1]
+		if a.work.finished || !sameBundleTarget(a.work.req.Bundle, head.req.Bundle) || m.invalid(ctx, a.work) != nil {
+			break
+		}
+		if limit := a.work.req.Deadline; !limit.IsZero() {
+			target.Latest = minTime(target.Latest, limit)
+		}
+		txs = append(txs, a.tx)
+		pending.lastBundleBlock = target.BlockNumber
+	}
+	err := m.cfg.BundleRouter.Broadcast(ctx, txs, target)
+	m.Metrics.broadcast(head.req, kind, err)
 	return err
 }
