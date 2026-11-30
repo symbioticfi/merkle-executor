@@ -86,8 +86,9 @@ failures before the cutoff. Every delivery uses the same signed bytes. A separat
 request identity authenticates the bundle and can be generated in memory.
 
 With a router configured, the manager targets the next block automatically for
-single transactions and ordered groups alongside the primary RPC. Explicit
-targets take precedence. A relay acknowledgment never settles the transaction.
+single transactions and ordered groups through the builders. Eligible work with
+an automatic target is resubmitted as the head advances, with consecutive
+nonces kept together. An explicit target expires at its chosen block and time. A relay acknowledgment never settles the transaction.
 Canonical receipts settle each signed transaction independently.
 
 `BundleRouter.StagePreview` restricts early delivery to an exact Ethereum slot

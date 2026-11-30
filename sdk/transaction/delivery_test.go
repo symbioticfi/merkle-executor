@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -44,42 +45,10 @@ func TestQuoteUsesAccessListOnlyWhenRequested(t *testing.T) {
 	}
 }
 
-func TestBroadcastSendsSameTransactionToBundleAndPrimary(t *testing.T) {
-	backend := newPracticalChain()
-	to := common.Address{1}
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: big.NewInt(1), To: &to})
-	target := BundleTarget{BlockNumber: 12, Latest: time.Now().Add(time.Second)}
-	bundles := make(chan struct {
-		hash common.Hash
-		aim  BundleTarget
-	}, 1)
-	m, _ := startAdmissionManager(t, backend, Config{MaxFeeGwei: 100, BroadcastBundle: func(_ context.Context, sent *types.Transaction, aim BundleTarget) error {
-		bundles <- struct {
-			hash common.Hash
-			aim  BundleTarget
-		}{sent.Hash(), aim}
-		return nil
-	}})
-	if err := m.broadcast(t.Context(), tx, Request{Bundle: target}, "initial"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case b := <-bundles:
-		if b.hash != tx.Hash() || b.aim != target {
-			t.Fatalf("wrong bundle: %+v", b)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("bundle was not sent")
-	}
-	if got := practicalAttempt(t, backend, 1); got.Hash() != tx.Hash() {
-		t.Fatal("primary did not receive the same transaction")
-	}
-}
-
-func TestManagerTargetsNextBlockForSingleAndGroupedExecutions(t *testing.T) {
+func TestBundleOnlyManagerRetargetsSingleAndGroupedExecutions(t *testing.T) {
 	for _, size := range []int{1, 2} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
-			payloads := make(chan relayBundle, 1)
+			payloads := make(chan relayBundle, 8)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var rpc struct {
 					Method string         `json:"method"`
@@ -116,20 +85,39 @@ func TestManagerTargetsNextBlockForSingleAndGroupedExecutions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case b := <-payloads:
-				if b.BlockNumber != "0x1" || len(b.Transactions) != size {
-					t.Fatalf("wrong automatic bundle target: %+v", b)
+			receive := func() relayBundle {
+				t.Helper()
+				select {
+				case b := <-payloads:
+					return b
+				case <-time.After(2 * time.Second):
+					t.Fatal("no automatic bundle")
+					return relayBundle{}
 				}
-				for i, raw := range b.Transactions {
-					tx := practicalAttempt(t, chain, i+1)
-					expected, err := tx.MarshalBinary()
-					if err != nil || raw != hexutil.Encode(expected) {
-						t.Fatalf("primary and builder transaction %d differ: %v", i, err)
-					}
+			}
+			first := receive()
+			if first.BlockNumber != "0x1" || len(first.Transactions) != size {
+				t.Fatalf("wrong automatic bundle target: %+v", first)
+			}
+			for i, raw := range first.Transactions {
+				var tx types.Transaction
+				bytes, err := hexutil.Decode(raw)
+				if err != nil {
+					t.Fatal(err)
 				}
-			case <-time.After(time.Second):
-				t.Fatal("no automatic bundle")
+				if err := tx.UnmarshalBinary(bytes); err != nil || tx.Nonce() != uint64(i) || tx.To() == nil || *tx.To() != requests[i].To {
+					t.Fatalf("wrong signed bundle member %d: %v", i, err)
+				}
+			}
+			chain.mu.Lock()
+			chain.advanceLocked("")
+			chain.mu.Unlock()
+			second := receive()
+			if second.BlockNumber != "0x2" || !slices.Equal(first.Transactions, second.Transactions) {
+				t.Fatalf("missed bundle did not move to the next block: %+v", second)
+			}
+			if len(chain.attempts()) != 0 {
+				t.Fatal("builder delivery leaked to the write RPC")
 			}
 		})
 	}

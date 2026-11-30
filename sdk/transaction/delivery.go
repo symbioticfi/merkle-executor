@@ -9,7 +9,7 @@ import (
 	"github.com/go-errors/errors"
 )
 
-// BundleTarget bounds extra private delivery to one block and its eligible timestamps.
+// BundleTarget bounds private delivery to one block and its eligible timestamps.
 // A zero block number uses the next signed-head block when a BundleRouter is configured.
 type BundleTarget struct {
 	BlockNumber uint64
@@ -76,13 +76,6 @@ func (m *Manager) estimateGas(ctx context.Context, req Request, msg ethereum.Cal
 	return gas, nil, nil
 }
 
-func (m *Manager) bundleGroupBroadcaster() BundleGroupBroadcaster {
-	if m.cfg.BundleRouter != nil {
-		return m.cfg.BundleRouter.Broadcast
-	}
-	return m.cfg.BroadcastBundleGroup
-}
-
 func (m *Manager) warmBundleRoutes(ctx context.Context) {
 	if m.cfg.BundleRouter != nil {
 		m.cfg.BundleRouter.Warm(ctx)
@@ -103,36 +96,15 @@ func (m *Manager) automaticBundleTarget(ctx context.Context, head uint64, deadli
 	return BundleTarget{BlockNumber: head + 1, Latest: cutoff}
 }
 
-func withRelay(ctx context.Context, target BundleTarget, primary, relay func(context.Context) error) error {
-	deadline := time.Now().Add(5 * time.Second)
-	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-		deadline = end
+func (m *Manager) latestDeliveryHead(ctx context.Context) (uint64, error) {
+	header, err := m.backend.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return 0, errors.Errorf("read delivery head: %w", err)
 	}
-	results := make(chan error, 2)
-	// Acknowledgment on one path must not interrupt delivery on the other.
-	// The original signing cutoff still bounds both attempts.
-	go func() {
-		send, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
-		defer cancel()
-		results <- primary(send)
-	}()
-	go func() {
-		send, cancel := context.WithDeadline(context.WithoutCancel(ctx), minTime(deadline, target.Latest))
-		defer cancel()
-		results <- relay(send)
-	}()
-	for range 2 {
-		select {
-		case err := <-results:
-			if err == nil {
-				return nil
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64()+1 == 0 {
+		return 0, errors.New("invalid delivery head")
 	}
-	// An attempt may have been accepted before the connection failed.
-	return errors.New("broadcast acknowledgment unavailable; ownership retained")
+	return header.Number.Uint64(), nil
 }
 
 func minTime(a, b time.Time) time.Time {
