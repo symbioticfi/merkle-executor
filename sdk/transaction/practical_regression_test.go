@@ -373,6 +373,50 @@ func TestPracticalWrongSignerOrPayloadCannotBecomeOwned(t *testing.T) {
 	}
 }
 
+func TestPracticalSameBlockConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		atInclusion bool
+		orphan      bool
+		wantReceipt bool
+	}{
+		{name: "canonical inclusion within five seconds", atInclusion: true, wantReceipt: true},
+		{name: "default still waits for a descendant"},
+		{name: "same-block mode still rejects orphaned receipts", atInclusion: true, orphan: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				chain := newPracticalChain()
+				manager := practicalManager(t, chain, practicalSigning(t, "1"), 1)
+				deadline := time.Now().Add(5 * time.Second)
+				results, accepted := manager.SendAsync(t.Context(), Request{
+					To: common.Address{1}, Deadline: deadline, ConfirmAtInclusion: tc.atInclusion,
+				})
+				if !accepted {
+					t.Fatal("request was not admitted")
+				}
+				tx := practicalAttempt(t, chain, 1)
+				chain.mine(tx, types.ReceiptStatusSuccessful, 0)
+				if tc.orphan {
+					chain.orphan(tx.Hash())
+				}
+				select {
+				case result := <-results:
+					if tc.wantReceipt {
+						if !result.Included() || result.Hash != tx.Hash() || !time.Now().Before(deadline) {
+							t.Fatalf("canonical signing receipt missed the deadline: %+v", result)
+						}
+					} else if !errors.Is(result.Err, context.DeadlineExceeded) || result.Included() {
+						t.Fatalf("accepted an insufficiently confirmed receipt: %+v", result)
+					}
+				case <-time.After(8 * time.Second):
+					t.Fatal("no result before a second slot")
+				}
+			})
+		})
+	}
+}
+
 func TestPracticalCanonicalRevertWaitsForDepthAfterReorg(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		chain := newPracticalChain()
