@@ -225,78 +225,104 @@ func (m *Manager) SendAsync(ctx context.Context, req Request) (<-chan Result, bo
 	}
 	return w.results, true
 }
-func (m *Manager) admit(ctx context.Context, req Request, strict bool) (*work, bool) {
+func newWork(ctx context.Context, req Request, strict bool) *work {
 	req.Data = bytes.Clone(req.Data)
 	if req.MaxFeePerGas != nil {
 		req.MaxFeePerGas = new(big.Int).Set(req.MaxFeePerGas)
 	}
 	w := &work{req: req, strict: strict, initialContext: ctx, ready: make(chan struct{}), results: make(chan Result, 1), errors: make(chan error, 1)}
 	w.initialDeadline, _ = ctx.Deadline()
+	return w
+}
+
+func (m *Manager) validateRequest(req Request) error {
+	if !m.initialized.Load() {
+		return errors.New("transaction manager is not initialized")
+	}
+	if req.To == (common.Address{}) {
+		return errors.New("nonzero transaction destination required")
+	}
+	if !req.Deadline.IsZero() && !time.Now().Before(req.Deadline) {
+		return context.DeadlineExceeded
+	}
+	if req.MaxFeePerGas != nil && (!uint256(req.MaxFeePerGas) || req.MaxFeePerGas.Sign() == 0) {
+		return errors.New("invalid request fee ceiling")
+	}
+	return nil
+}
+
+func (m *Manager) reserveSlot(ctx context.Context, strict bool) error {
+	select {
+	case <-m.stopping:
+		return ErrStopped
+	default:
+	}
+	m.demand.Add(1)
+	select {
+	case m.slot <- struct{}{}:
+		m.strict.Store(strict)
+		return nil
+	case <-ctx.Done():
+		m.demand.Add(-1)
+		return ctx.Err()
+	case <-m.stopping:
+		m.demand.Add(-1)
+		return ErrStopped
+	}
+}
+
+func (m *Manager) releaseSlot() {
+	m.strict.Store(false)
+	m.demand.Add(-1)
+	<-m.slot
+}
+
+// handoff gives the worker ownership of the reserved slot on success.
+func (m *Manager) handoff(ctx context.Context, w *work) error {
+	select {
+	case m.queue <- w:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.stopping:
+		return ErrStopped
+	}
+}
+
+func (m *Manager) admit(ctx context.Context, req Request, strict bool) (*work, bool) {
+	w := newWork(ctx, req, strict)
 	fail := func(err error) (*work, bool) {
 		w.results <- Result{Err: err, NotAdmitted: true}
 		close(w.ready)
 		return w, true
 	}
-	if err := ctx.Err(); err != nil {
+	if ctx.Err() != nil {
 		return nil, false
 	}
-	if !m.initialized.Load() {
-		return fail(errors.New("transaction manager is not initialized"))
+	if err := m.validateRequest(w.req); err != nil {
+		return fail(err)
 	}
-	if req.To == (common.Address{}) {
-		return fail(errors.New("nonzero transaction destination required"))
-	}
-	if !req.Deadline.IsZero() && !time.Now().Before(req.Deadline) {
-		return fail(context.DeadlineExceeded)
-	}
-	if req.MaxFeePerGas != nil && (!uint256(req.MaxFeePerGas) || req.MaxFeePerGas.Sign() == 0) {
-		return fail(errors.New("invalid request fee ceiling"))
-	}
-	waitCtx, cancel := context.WithCancel(ctx)
-	if !req.Deadline.IsZero() {
-		cancel()
-		waitCtx, cancel = context.WithDeadline(ctx, req.Deadline)
-	}
+	waitCtx, cancel := withOptionalDeadline(ctx, req.Deadline)
 	defer cancel()
-	m.demand.Add(1)
-	accepted := false
-	defer func() {
-		if !accepted {
-			m.demand.Add(-1)
+	err := m.reserveSlot(waitCtx, strict)
+	if err == nil {
+		err = m.handoff(waitCtx, w)
+		if err == nil {
+			return w, true
 		}
-	}()
-	select {
-	case <-m.stopping:
-		return fail(ErrStopped)
-	default:
+		m.releaseSlot()
 	}
-	select {
-	case m.slot <- struct{}{}:
-	case <-waitCtx.Done():
-		if ctx.Err() != nil {
-			return nil, false
-		}
-		return fail(waitCtx.Err())
-	case <-m.stopping:
-		return fail(ErrStopped)
+	if ctx.Err() != nil && !errors.Is(err, ErrStopped) {
+		return nil, false
 	}
-	m.strict.Store(strict)
-	select {
-	case m.queue <- w:
-		accepted = true
-		return w, true
-	case <-waitCtx.Done():
-		m.strict.Store(false)
-		<-m.slot
-		if ctx.Err() != nil {
-			return nil, false
-		}
-		return fail(waitCtx.Err())
-	case <-m.stopping:
-		m.strict.Store(false)
-		<-m.slot
-		return fail(ErrStopped)
+	return fail(err)
+}
+
+func withOptionalDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if deadline.IsZero() {
+		return context.WithCancel(ctx)
 	}
+	return context.WithDeadline(ctx, deadline)
 }
 
 // Start owns all accepted work. Shutdown stops intake, then observes/rebroadcasts
@@ -542,9 +568,7 @@ func (m *Manager) finish(w *work, err error, receipt *types.Receipt) {
 	w.readyOnce.Do(func() { close(w.ready) })
 	if m.current == w {
 		m.current = nil
-		m.strict.Store(false)
-		m.demand.Add(-1)
-		<-m.slot
+		m.releaseSlot()
 	}
 }
 

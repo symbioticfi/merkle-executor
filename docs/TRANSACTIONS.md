@@ -21,6 +21,23 @@ busy. A canonical receipt authorizes settlement; a canonical revert halts the
 selected recipe members. If an older owned call wins the same nonce, the newer
 plan is discarded without settlement and must be freshly prepared.
 
+## Deadline-aware batches
+
+`SendPrepared` reserves the signer's lane before asking a host to build a
+request. The callback returns the submission cutoff for the initial signature
+and broadcast. The request deadline governs confirmation and subsequent signing.
+
+Run `transaction.BatchQueue` on the host lifecycle context to queue deadline-bound
+work and combine compatible items. After lane admission, the queue opens a batch
+window and calls the host's `Prepare` and `Build` callbacks. The host chooses the
+window and validates the work. The queue defers incompatible items and retries
+work that missed its cutoffs before signing while its callers are still waiting.
+Every admitted member receives the same transaction outcome. The optional
+`Release` callback unwinds excluded, unsigned or canonically reverted work.
+Included or uncertain work stays with the host's reconciliation policy.
+Use `recipes.BatchRoutedExecutions` to compose and simulate already authorized
+calls sharing a direct executor or AccessManager route.
+
 ## Signing and fees
 
 Before each signature, the manager checks the business deadline, optional
@@ -38,13 +55,16 @@ A request can set `FeeHistoryPolicy` to select a lookback window and reward
 percentile. The policy takes the lower median of the per-block rewards, with a
 1 wei minimum and the configured maximum initial tip. It uses the history's
 next-block base fee when calculating the initial fee cap.
-An opted-in request can use an access list when the host backend verifies that
-it preserves execution at a lower gas cost. The probe is bounded and runs beside
-plain gas estimation. A request can also provide a single-block bundle target
-for a host-configured broadcaster. After recording the signed identity, the
-manager submits identical signed bytes through the primary and optional bundle
-paths in parallel. A relay acknowledgment never substitutes for canonical
-receipt confirmation.
+`Request.OptimizeAccessList` enables the bounded probe alongside plain gas
+estimation. The SDK chain client compares return data, logs and gas use at the
+same canonical head before choosing the access list. Hosts with their own
+backend can delegate to `chain.OptimizeAccessList`.
+
+`transaction.NewBundleBroadcaster` provides fanout to configured bundle relays
+and accepts the authentication key from the host. A request can select a
+single-block bundle target. After recording the signed identity, the manager
+submits identical bytes through the primary RPC and the relay fanout in parallel.
+Canonical receipt confirmation determines the outcome.
 
 A request can set `ConfirmAtInclusion` when its deadline requires replying in
 the block that mined it. The manager rechecks the canonical inclusion block
