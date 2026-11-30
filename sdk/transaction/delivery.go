@@ -7,6 +7,7 @@ import (
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-errors/errors"
+	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 )
 
 // BundleTarget bounds private delivery to one block and its eligible timestamps.
@@ -99,7 +100,7 @@ func (m *Manager) automaticBundleTarget(ctx context.Context, head uint64, deadli
 func (m *Manager) latestDeliveryHead(ctx context.Context) (uint64, error) {
 	header, err := m.backend.HeaderByNumber(ctx, nil)
 	if err != nil {
-		return 0, errors.Errorf("read delivery head: %w", err)
+		return 0, protocolio.Failure("read delivery head", err)
 	}
 	if header == nil || header.Number == nil || !header.Number.IsUint64() || header.Number.Uint64()+1 == 0 {
 		return 0, errors.New("invalid delivery head")
