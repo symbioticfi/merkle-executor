@@ -64,6 +64,8 @@ type Request struct {
 	FeeHistoryPolicy   FeeHistoryPolicy
 	OptimizeAccessList bool
 	Bundle             BundleTarget
+	// ConfirmAtInclusion proves canonical inclusion without waiting for a descendant.
+	ConfirmAtInclusion bool
 	// Obsolete reports business invalidity; errors preserve the signed lifecycle.
 	Obsolete func(context.Context) (bool, error)
 	Label    string
@@ -680,7 +682,19 @@ func (m *Manager) observe(ctx context.Context) bool {
 			}
 			continue
 		}
-		receipt, err = confirmReceipt(ctx, m.backend, receipt, m.cfg.Confirmations)
+		// Identical signatures retain their first request owner and its
+		// confirmation policy regardless of poll order.
+		for _, owned := range pending.attempts {
+			if owned.tx.Hash() == receipt.TxHash {
+				a = owned
+				break
+			}
+		}
+		depth := m.cfg.Confirmations
+		if a.work.req.ConfirmAtInclusion {
+			depth = 0
+		}
+		receipt, err = confirmReceipt(ctx, m.backend, receipt, depth)
 		if err != nil {
 			if m.current != nil {
 				m.report(m.current, err)
@@ -689,13 +703,6 @@ func (m *Manager) observe(ctx context.Context) bool {
 		}
 		if receipt == nil {
 			continue
-		}
-		// Identical signatures retain their first request owner regardless of poll order.
-		for _, owned := range pending.attempts {
-			if owned.tx.Hash() == receipt.TxHash {
-				a = owned
-				break
-			}
 		}
 		m.Metrics.receipt(a.work.req, receipt)
 		if !a.work.finished {

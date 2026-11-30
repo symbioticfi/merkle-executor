@@ -45,6 +45,11 @@ for a host-configured broadcaster. After recording the signed identity, the
 manager submits identical signed bytes through the primary and optional bundle
 paths in parallel. A relay acknowledgment never substitutes for canonical
 receipt confirmation.
+
+A request can set `ConfirmAtInclusion` when its deadline requires replying in
+the block that mined it. The manager rechecks the canonical inclusion block
+and receipt using depth zero. Other requests use the configured descendant
+depth. Identical signed transactions use their first owner's policy.
 Replacements use `ReplacementInterval` as their normal cadence and wait for
 chain-head progress. Both fee fields increase by at least 12.5% over accepted
 fees, with fresh gas and funding checks. Rejected candidates do not raise the
