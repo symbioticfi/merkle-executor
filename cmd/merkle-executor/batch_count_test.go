@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/symbioticfi/merkle-executor/internal/config"
 	distributor "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
 	accountbinding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkleaccount"
 	multicall "github.com/symbioticfi/merkle-executor/sdk/bindings/multicall3"
@@ -360,5 +361,27 @@ func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certifica
 	path = writeCLIConfig(t, t.TempDir(), cfg)
 	if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), "observability listener failed") {
 		t.Fatalf("send startup with occupied listener: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, *config.Config)
+		want   string
+	}{
+		{"missing signer", func(t *testing.T, cfg *config.Config) { t.Setenv(cfg.Signer.KeyEnv, "") }, "signer env variable is empty"},
+		{"incorrect signer", func(_ *testing.T, cfg *config.Config) { cfg.Signer.Address = target.Hex() }, "signer key does not match"},
+		{"missing relay identity", func(t *testing.T, cfg *config.Config) {
+			cfg.Chain.BundleAuthKeyEnv = "MERKLE_TEST_MISSING_RELAY_AUTH"
+			t.Setenv(cfg.Chain.BundleAuthKeyEnv, "")
+		}, "bundle authentication key"},
+		{"disabled mainnet routes", func(_ *testing.T, cfg *config.Config) { cfg.Chain.BundleRelayURLs = []string{} }, "mainnet sending requires a bundle route"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := cfg
+			tc.mutate(t, &input)
+			path := writeCLIConfig(t, t.TempDir(), input)
+			if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("invalid send configuration: %v", err)
+			}
+		})
 	}
 }
