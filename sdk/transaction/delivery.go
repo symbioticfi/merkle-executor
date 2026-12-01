@@ -2,6 +2,7 @@ package transaction
 
 import (
 	"context"
+	"math/big"
 	"time"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -98,4 +99,65 @@ func minTime(a, b time.Time) time.Time {
 		return b
 	}
 	return a
+}
+
+// expireStrictBundle settles the remaining tickets only when every outstanding
+// delivery window has closed and the account still owns the first unused nonce.
+func (m *Manager) expireStrictBundle(ctx context.Context) bool {
+	if m.cfg.BundleRouter == nil || m.pending == nil {
+		return false
+	}
+	w := m.current
+	if w == nil && len(m.group) != 0 {
+		w = m.pending.attempts[0].work
+	}
+	if w == nil || !w.strict || w.finished || w.req.Deadline.IsZero() || time.Now().Before(w.req.Deadline) {
+		return false
+	}
+
+	nonces := append([]*pendingNonce{m.pending}, m.future...)
+	var lastBlock uint64
+	for _, p := range nonces {
+		if p.resolved || p.private || p.maxBundleBlock == 0 {
+			return false
+		}
+		lastBlock = max(lastBlock, p.maxBundleBlock)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	head, err := m.latestDeliveryHead(ctx)
+	if err != nil || head <= lastBlock || head-lastBlock < m.cfg.Confirmations {
+		return false
+	}
+	block := new(big.Int).SetUint64(head - m.cfg.Confirmations)
+	witness, err := m.backend.HeaderByNumber(ctx, block)
+	if err != nil || witness == nil || witness.Number == nil || witness.Number.Cmp(block) != 0 {
+		return false
+	}
+	mined, err := m.backend.NonceAt(ctx, m.signer.Address(), block)
+	if err != nil || mined != m.pending.nonce {
+		return false
+	}
+	// Retain ownership if a transaction is visible past its bundle window.
+	if err := m.checkPendingNonce(ctx, mined); err != nil {
+		return false
+	}
+	stable, err := m.backend.HeaderByNumber(ctx, block)
+	if err != nil || stable == nil || stable.Hash() != witness.Hash() {
+		return false
+	}
+
+	// Keep the attempts on each result for diagnostics. They can no longer
+	// land in a target block, so new work may reuse these nonce slots.
+	for _, p := range nonces {
+		p.resolved = true
+	}
+	m.advanceResolvedNonces()
+	for _, p := range nonces {
+		for _, a := range p.attempts {
+			m.finish(a.work, ErrBundleExpired, nil)
+		}
+	}
+	return true
 }

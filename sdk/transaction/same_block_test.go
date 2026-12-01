@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/go-errors/errors"
 )
 
 type fundedForOne struct{ *practicalChain }
@@ -173,4 +175,104 @@ func TestExecutionTicketsTrackEachReceiptPastDeadline(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDroppedBundleReleasesExecutionTicketsAfterConfirmation(t *testing.T) {
+	for _, consumed := range []bool{false, true} {
+		name := "unused nonce"
+		if consumed {
+			name = "missing receipt for consumed nonce"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				chain := newPracticalChain()
+				router, err := NewBundleRouter(1, []string{"https://builder.invalid"}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundles := make(chan relayBundle, 4)
+				builderFixture(t, router, func(call builderTestCall) string {
+					if call.Method == "eth_sendBundle" {
+						bundles <- builderParam[relayBundle](t, call)
+					}
+					return builderACK
+				})
+				m := practicalManagerConfig(t, chain, practicalSigning(t, "1"), Config{
+					MaxFeeGwei: 100, Confirmations: 2, PollInterval: time.Second, BundleRouter: router,
+				})
+				sender := m.Sender("rfq")
+				deadline := time.Now().Add(2 * time.Second)
+				tickets, err := sender.SubmitGroup(t.Context(), []ExecutionRequest{
+					{To: common.Address{1}, Deadline: deadline},
+					{To: common.Address{2}, Deadline: deadline},
+				})
+				if err != nil || len(tickets) != 2 {
+					t.Fatalf("submit group: %v, tickets=%d", err, len(tickets))
+				}
+				bundle := receiveDelivery(t, bundles)
+				if bundle.BlockNumber != "0x1" || len(bundle.Transactions) != 2 {
+					t.Fatalf("unexpected first bundle: %+v", bundle)
+				}
+
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				chain.mu.Lock()
+				chain.advanceLocked("")
+				chain.advanceLocked("")
+				chain.mu.Unlock()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				for _, ticket := range tickets {
+					if _, err := ticket.Poll(t.Context()); !ticket.Busy() || errors.Is(err, ErrBundleExpired) {
+						t.Fatalf("released before the target reached confirmation depth: %v", err)
+					}
+				}
+
+				chain.mu.Lock()
+				chain.advanceLocked("")
+				if consumed {
+					chain.nonce++
+				}
+				chain.mu.Unlock()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+
+				for _, ticket := range tickets {
+					result, err := ticket.Poll(t.Context())
+					if consumed {
+						if !ticket.Busy() || errors.Is(err, ErrBundleExpired) {
+							t.Fatalf("released a consumed nonce without a receipt: %v", err)
+						}
+					} else if result != nil || ticket.Busy() || !errors.Is(err, ErrBundleExpired) {
+						t.Fatalf("dropped bundle did not settle: result=%v err=%v", result, err)
+					}
+				}
+				if consumed {
+					return
+				}
+
+				deadline = time.Now().Add(2 * time.Second)
+				tickets, err = sender.SubmitGroup(t.Context(), []ExecutionRequest{
+					{To: common.Address{3}, Deadline: deadline},
+					{To: common.Address{4}, Deadline: deadline},
+				})
+				if err != nil || len(tickets) != 2 || !tickets[0].Signed() || !tickets[1].Signed() {
+					t.Fatalf("fresh group failed to sign: %v", err)
+				}
+				fresh := receiveDelivery(t, bundles)
+				for i, raw := range fresh.Transactions {
+					var tx types.Transaction
+					if err := tx.UnmarshalBinary(hexutil.MustDecode(raw)); err != nil {
+						t.Fatal(err)
+					}
+					if tx.Nonce() != uint64(i) || *tx.To() != (common.Address{byte(i + 3)}) {
+						t.Fatalf("fresh bundle has incorrect transaction %d: nonce=%d to=%v", i, tx.Nonce(), tx.To())
+					}
+				}
+				if len(fresh.Transactions) != 2 {
+					t.Fatalf("fresh bundle has %d transactions", len(fresh.Transactions))
+				}
+			})
+		})
+	}
 }

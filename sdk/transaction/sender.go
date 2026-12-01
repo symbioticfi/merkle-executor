@@ -41,7 +41,7 @@ const MaxExecutionGroup = maxSameBlockTransactions
 
 // SubmitGroup sends independently validated execution envelopes together.
 // The caller's context bounds signing. Each returned ticket tracks its own
-// receipt past the request's deadline, just as the single strict sender does.
+// receipt or confirmed bundle expiry, even past the signing deadline.
 func (s *Sender) SubmitGroup(ctx context.Context, requests []ExecutionRequest) ([]ExecutionTicket, error) {
 	if s.manager == nil {
 		return nil, errors.New("transaction manager required")
