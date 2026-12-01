@@ -6,7 +6,7 @@ import (
 
 	"github.com/go-errors/errors"
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // TxManager exposes deployment transaction budgets.
@@ -24,7 +24,7 @@ func (c *TxManager) UnmarshalYAML(node *yaml.Node) error {
 		switch key.Value {
 		case "maxFeeGwei":
 		case "maxGas":
-			// yaml.v3 otherwise truncates fractional numbers and can round overflow.
+			// Enforce integer syntax before decoding so fractions and overflow fail.
 			if value.Kind == yaml.AliasNode {
 				value = value.Alias
 			}
