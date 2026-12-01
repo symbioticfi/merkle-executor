@@ -426,12 +426,12 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 		m.finish(w, ErrBusy, nil)
 		return
 	}
-	nonce, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
+	nonce, err := m.readMinedNonce(ctx)
 	if err != nil {
 		m.finish(w, protocolio.Failure("read mined nonce", err), nil)
 		return
 	}
-	if nonce < m.nonceFloor || nonce == math.MaxUint64 {
+	if nonce == math.MaxUint64 {
 		m.finish(w, errors.New("inconsistent sending nonce"), nil)
 		return
 	}
@@ -532,12 +532,35 @@ func (m *Manager) prepare(ctx context.Context, w *work, nonce uint64, floor fees
 	return tx, err
 }
 
+// readMinedNonce waits for the sending endpoint to catch up to a confirmed
+// receipt. The signing context bounds the wait and unknown pending work is
+// still checked by the caller.
+func (m *Manager) readMinedNonce(ctx context.Context) (uint64, error) {
+	nonce, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
+	if err != nil || nonce >= m.nonceFloor {
+		return nonce, err
+	}
+	retry := time.NewTicker(min(m.cfg.PollInterval, 100*time.Millisecond))
+	defer retry.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-retry.C:
+			nonce, err = m.backend.NonceAt(ctx, m.signer.Address(), nil)
+			if err != nil || nonce >= m.nonceFloor {
+				return nonce, err
+			}
+		}
+	}
+}
+
 func (m *Manager) recheckNonce(ctx context.Context, nonce uint64, requireIdle bool) error {
-	fresh, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
+	fresh, err := m.readMinedNonce(ctx)
 	if err != nil {
 		return protocolio.Failure("recheck mined nonce before signing", err)
 	}
-	if fresh != nonce || fresh < m.nonceFloor {
+	if fresh != nonce {
 		return ErrNonceConsumed
 	}
 	if requireIdle {
