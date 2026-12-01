@@ -391,3 +391,19 @@ func TestProbeRuntimeIsImmutableAndRejectsMalformedArtifacts(t *testing.T) {
 		t.Fatal("caller mutation changed cached probe code")
 	}
 }
+
+func TestCorruptProbeStopsBeforeRPC(t *testing.T) {
+	// Simulate a damaged embedded artifact and exercise the public entry point.
+	original := probeRuntime
+	t.Cleanup(func() { probeRuntime = original })
+	probeRuntime = func() (string, error) { return decodeProbeRuntime([]byte(`{"Runtime":"0xzz"}`)) }
+	s, r, tree := capacityFixture(t)
+	reader := &noRPC{}
+	p, err := New(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil); err == nil || len(out) != 0 || reader.calls != 0 {
+		t.Fatalf("damaged probe reached execution: %+v %v (%d reads)", out, err, reader.calls)
+	}
+}

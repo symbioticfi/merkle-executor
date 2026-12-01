@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	binding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
+	"github.com/symbioticfi/merkle-executor/sdk/provider"
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
 
@@ -202,5 +203,71 @@ func TestCommittedClaimLayout(t *testing.T) {
 		if got, err := claimLayoutOf(action(account, data), account); err != nil || got != nil {
 			t.Fatal(got, err)
 		}
+	}
+}
+
+func TestClaimRequirementsPreserveAuthorization(t *testing.T) {
+	account, distributor := addr(1), addr(2)
+	contract := binding.NewMerklDistributor()
+	raw := contract.PackClaim([]common.Address{account}, []common.Address{addr(3)}, []*big.Int{big.NewInt(17)}, [][][32]byte{{}})
+	commit := recipes.Arguments("uint256", "bytes32[]", "uint256[][]")
+	s := provider.Snapshot{Account: account}
+	base, err := claimLayoutOf(recipes.ManagedAction{Leaf: recipes.Leaf{Target: distributor, Data: raw}}, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	word := func(offset int, source uint8) *big.Int {
+		v := new(big.Int).Lsh(big.NewInt(int64(offset)), 224)
+		return v.Or(v, new(big.Int).Lsh(big.NewInt(int64(source)), 216))
+	}
+	aliases, err := nestedCallArgs.Pack(distributor, raw, []*big.Int{word(base.tokenWords[0], recipes.Input), word(base.amounts[0], recipes.Input)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard, err := guardedArgs.Pack([][]byte{}, [][]byte{append([]byte{recipes.Call}, aliases...)}, []*big.Int{new(big.Int)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	add, err := recipes.Arguments("uint256", "uint256").Pack(big.NewInt(1), big.NewInt(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name            string
+		data            []byte
+		native          int64
+		repeat          bool
+		bindings        []*big.Int
+		wantErr         bool
+		actions, values int
+	}{
+		{"unrelated", []byte{1, 2, 3, 4}, 0, false, nil, false, 0, 0},
+		{"malformed", claimSelector, 0, false, nil, true, 0, 0},
+		{"native value", raw, 1, false, nil, true, 0, 0},
+		{"duplicate claim", raw, 0, true, nil, true, 0, 0},
+		{"aliased claim fields", append(bytes.Clone(guardedSelector), guard...), 0, false, nil, true, 0, 0},
+		{"binds an ABI header", raw, 0, false, []*big.Int{word(4, recipes.Input)}, true, 0, 0},
+		{"result amount", raw, 0, false, []*big.Int{word(base.amounts[0], recipes.Result)}, false, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaf := recipes.Leaf{Target: account, Data: tc.data, DataMask: make([]byte, len(tc.data)), Value: big.NewInt(tc.native)}
+			leaf.Hash, err = recipes.HashLeaf(leaf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree := &recipes.Tree{Root: leaf.Hash, Leaves: []recipes.Leaf{leaf}}
+			manage, err := commit.Pack(big.NewInt(1), [][32]byte{leaf.Hash}, [][]*big.Int{tc.bindings})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := recipes.Recipe{Steps: [][]byte{append([]byte{recipes.Add}, add...), append([]byte{recipes.Manage}, manage...)}}
+			if tc.repeat {
+				r.Steps = append(r.Steps, r.Steps[1])
+			}
+			req, err := (&Automatic{}).RecipeRequirements(s, r, tree)
+			if (err != nil) != tc.wantErr || len(req.Actions) != tc.actions || len(req.Values) != tc.values {
+				t.Fatal(req, err)
+			}
+		})
 	}
 }

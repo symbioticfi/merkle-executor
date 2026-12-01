@@ -324,3 +324,75 @@ func TestAutomaticPreflightAndSnapshotErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestUnavailableRewardAndOptionalGate(t *testing.T) {
+	p := &Automatic{}
+	s := provider.Snapshot{Account: addr(1), ChainID: big.NewInt(1), BlockNumber: big.NewInt(1)}
+	for _, tc := range []struct {
+		name   string
+		tokens []string
+		absent bool
+	}{
+		{"absent runtime reward", []string{common.Address{}.Hex()}, true},
+		{"ambiguous runtime reward", []string{common.Address{}.Hex(), addr(3).Hex()}, false},
+		{"invalid fixed carrier", []string{addr(3).Hex()}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, out, _, err := p.prepareClaim(s, Config{Tokens: tc.tokens}, rewardSet{}, nil, nil)
+			if err == nil || errors.Is(err, errAbsentReward) != tc.absent || len(out.Actions) != 0 {
+				t.Fatal(out, err)
+			}
+		})
+	}
+	gate := recipeClaim{action: recipes.ManagedAction{Step: 0}, cfg: Config{ClaimableInputs: []uint{0}}}
+	ref := new(big.Int).Lsh(big.NewInt(1), 216)
+	call, err := nestedCallArgs.Pack(addr(3), []byte{1, 2, 3, 4}, []*big.Int{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		step    []byte
+		wantErr bool
+	}{
+		{append([]byte{recipes.Call}, call...), false}, {[]byte{255}, true},
+	} {
+
+		ok, err := canIdleAbsentClaim(recipes.Recipe{Steps: [][]byte{{recipes.Min}, tc.step}}, gate)
+		if ok || (err != nil) != tc.wantErr {
+			t.Fatal(ok, err)
+		}
+	}
+}
+
+func TestRewardFetchErrors(t *testing.T) {
+	for _, body := range []string{"[", "null"} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+			defer srv.Close()
+			client, err := protocolio.NewHTTP(protocolio.HTTPConfig{URL: srv.URL}, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rewards(t.Context(), client, addr(1), big.NewInt(1)); err == nil || errors.Is(err, provider.ErrNotReady) {
+				t.Fatal("invalid reward API body classified as usable", err)
+			}
+		})
+	}
+}
+
+func TestStandaloneClaimHonorsPinnedToken(t *testing.T) {
+	s := provider.Snapshot{Account: addr(1)}
+	wanted, other := addr(2), addr(3)
+	claim := recipeClaim{cfg: Config{Tokens: []string{wanted.Hex()}}, layout: &claimLayout{tokens: []common.Address{wanted}}}
+	p := &Automatic{}
+	// A ready reward for another asset is insufficient. The provider must
+	// return idle without trying a getter or substituting that token.
+	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{other: {}}); len(outputs) != 0 || !errors.Is(err, provider.ErrNotReady) {
+		t.Fatal(outputs, err)
+	}
+	// A matching token reaches carrier validation. Errors must surface without
+	// creating an execution or becoming an idle outcome.
+	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{wanted: {}}); len(outputs) != 0 || err == nil || errors.Is(err, provider.ErrNotReady) {
+		t.Fatal(outputs, err)
+	}
+}
