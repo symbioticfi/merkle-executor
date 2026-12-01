@@ -504,3 +504,84 @@ func TestPracticalNonceAdvanceDoesNotPreventNativeExpiry(t *testing.T) {
 		}
 	})
 }
+
+type laggingHeadChain struct {
+	*practicalChain
+	staleNonce atomic.Bool
+	staleHead  atomic.Bool
+}
+
+func (b *laggingHeadChain) NonceAt(ctx context.Context, account common.Address, block *big.Int) (uint64, error) {
+	if block == nil && b.staleNonce.Swap(false) {
+		return 0, nil
+	}
+	return b.practicalChain.NonceAt(ctx, account, block)
+}
+
+func (b *laggingHeadChain) HeaderByNumber(ctx context.Context, block *big.Int) (*types.Header, error) {
+	if block == nil && b.staleHead.Load() {
+		block = new(big.Int)
+	}
+	return b.practicalChain.HeaderByNumber(ctx, block)
+}
+
+func TestPracticalNextSendRetriesStaleMinedNonce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := &laggingHeadChain{practicalChain: newPracticalChain()}
+		m := practicalManagerConfig(t, chain, practicalSigning(t, "1"), Config{
+			MaxFeeGwei: 100, PollInterval: time.Millisecond,
+		})
+		request := Request{To: common.Address{1}, Deadline: time.Now().Add(5 * time.Second), ConfirmAtInclusion: true}
+		first, admitted := m.SendAsync(t.Context(), request)
+		if !admitted {
+			t.Fatal("first request was not admitted")
+		}
+		chain.mine(practicalAttempt(t, chain.practicalChain, 1), types.ReceiptStatusSuccessful, 0)
+		if result := <-first; !result.Included() {
+			t.Fatalf("first transaction was not confirmed: %+v", result)
+		}
+		synctest.Wait()
+
+		chain.staleNonce.Store(true)
+		second, admitted := m.SendAsync(t.Context(), request)
+		if !admitted {
+			t.Fatal("second request was not admitted")
+		}
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case result := <-second:
+			t.Fatalf("second request was rejected after a stale read: %+v", result)
+		default:
+		}
+		tx := practicalAttempt(t, chain.practicalChain, 2)
+		if tx.Nonce() != 1 {
+			t.Fatalf("signed nonce %d, want 1", tx.Nonce())
+		}
+		chain.mine(tx, types.ReceiptStatusSuccessful, 0)
+		if result := <-second; !result.Included() {
+			t.Fatalf("second transaction was not confirmed: %+v", result)
+		}
+	})
+}
+
+func TestPracticalInclusionUsesTheNumberedHeaderWhenLatestLags(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := &laggingHeadChain{practicalChain: newPracticalChain()}
+		m := practicalManagerConfig(t, chain, practicalSigning(t, "1"), Config{
+			MaxFeeGwei: 100, PollInterval: time.Millisecond,
+		})
+		results, admitted := m.SendAsync(t.Context(), Request{
+			To: common.Address{1}, Deadline: time.Now().Add(5 * time.Second), ConfirmAtInclusion: true,
+		})
+		if !admitted {
+			t.Fatal("request was not admitted")
+		}
+		tx := practicalAttempt(t, chain.practicalChain, 1)
+		chain.staleHead.Store(true)
+		chain.mine(tx, types.ReceiptStatusSuccessful, 0)
+		if result := <-results; !result.Included() {
+			t.Fatalf("numbered canonical receipt was not confirmed: %+v", result)
+		}
+	})
+}
