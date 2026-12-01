@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/big"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	binding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
+	wire "github.com/symbioticfi/merkle-executor/sdk/protocoltypes"
 	"github.com/symbioticfi/merkle-executor/sdk/provider"
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
@@ -65,13 +67,13 @@ func TestProofInputAndIndependentHash(t *testing.T) {
 	}
 	for _, raw := range []string{sibling.Hex(), strings.ToUpper(sibling.Hex())} {
 		var dst common.Hash
-		if err := fillVerifiedProof(account, token, amount, []string{raw}, dst[:], root); err != nil || dst != sibling {
+		if err := fillVerifiedProof(account, token, amount, []string{raw}, dst[:], root, nil); err != nil || dst != sibling {
 			t.Fatalf("proof %q: %s %v", raw, dst, err)
 		}
 	}
 	for _, raw := range []string{sibling.Hex()[2:], "0x00", "0xg" + sibling.Hex()[3:]} {
 		var dst common.Hash
-		if err := fillVerifiedProof(account, token, amount, []string{raw}, dst[:], root); err == nil {
+		if err := fillVerifiedProof(account, token, amount, []string{raw}, dst[:], root, nil); err == nil {
 			t.Fatalf("accepted malformed proof %q", raw)
 		}
 	}
@@ -269,5 +271,47 @@ func TestClaimRequirementsPreserveAuthorization(t *testing.T) {
 				t.Fatal(req, err)
 			}
 		})
+	}
+}
+
+func TestInventoryProofCacheKeepsEveryVerification(t *testing.T) {
+	account := addr(8)
+	rows, root, proofs := rewardInventory(t, account, 8)
+	set, err := indexRewards([]wire.MerklEntry{{Chain: wire.MerklChain{ID: 1}, Rewards: rows}}, 1)
+	if err != nil || set.pairs == nil {
+		t.Fatal("missing proof levels", err)
+	}
+	amount := big.NewInt(100)
+	check := func(t *testing.T, i int) {
+		t.Helper()
+		token := common.HexToAddress(rows[i].Token.Address)
+		raw := append([]string(nil), rows[i].Proofs...)
+		dst := make([]byte, len(raw)*32)
+		if err := fillVerifiedProof(account, token, amount, raw, dst, root, set.pairs); err != nil {
+			t.Fatal(err)
+		}
+		for j := range raw {
+			if common.Hash(dst[32*j:32*j+32]) != proofs[i][j] {
+				t.Fatal("cached pair changed proof calldata")
+			}
+			old := raw[j]
+			raw[j] = common.Hash{}.Hex()
+			if err := fillVerifiedProof(account, token, amount, raw, dst, root, set.pairs); err == nil {
+				t.Fatalf("accepted wrong sibling at level %d", j)
+			}
+			raw[j] = old
+		}
+		if err := fillVerifiedProof(account, token, amount, raw, dst, common.Hash{}, set.pairs); err == nil {
+			t.Fatal("cached root replaced current root")
+		}
+		if err := fillVerifiedProof(account, token, amount, raw, dst, root, set.pairs); err != nil {
+			t.Fatalf("invalid proof affected later valid claim: %v", err)
+		}
+	}
+	for _, i := range []int{7, 0, 4, 4, 1, 6, 3, 2, 5, 0} {
+		check(t, i)
+	}
+	for i := range rows {
+		t.Run(strconv.Itoa(i), func(t *testing.T) { t.Parallel(); check(t, i) })
 	}
 }

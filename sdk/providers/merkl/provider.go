@@ -34,11 +34,14 @@ type Config struct {
 }
 
 // The HTTP response owns the immutable reward rows for this preparation.
-type rewardSet map[common.Address]*wire.MerklReward
+type rewardSet struct {
+	rows  map[common.Address]*wire.MerklReward
+	pairs *proofCache
+}
 
 func (set rewardSet) tokens() []string {
-	tokens := make([]string, 0, len(set))
-	for token := range set {
+	tokens := make([]string, 0, len(set.rows))
+	for token := range set.rows {
 		tokens = append(tokens, token.Hex())
 	}
 	sort.Strings(tokens)
@@ -51,10 +54,10 @@ func rewards(ctx context.Context, client *protocolio.Client, account common.Addr
 	var v []wire.MerklEntry
 	_, e := client.JSON(ctx, http.MethodGet, "/v4/users/"+strings.ToLower(account.Hex())+"/rewards?chainId="+chainID.String(), nil, &v)
 	if e != nil {
-		return nil, e
+		return rewardSet{}, e
 	}
 	if v == nil {
-		return nil, errors.New("Merkl response must be a rewards array")
+		return rewardSet{}, errors.New("Merkl response must be a rewards array")
 	}
 	return indexRewards(v, chainID.Int64())
 }
@@ -63,35 +66,40 @@ func indexRewards(entries []wire.MerklEntry, chainID int64) (rewardSet, error) {
 	var selected rewardSet
 	for _, entry := range entries {
 		if entry.Chain.ID <= 0 || entry.Rewards == nil {
-			return nil, errors.New("Merkl malformed chain entry")
+			return rewardSet{}, errors.New("Merkl malformed chain entry")
 		}
 		if entry.Chain.ID != chainID {
 			continue
 		}
-		if selected != nil {
-			return nil, errors.New("Merkl response contains duplicate chain entries")
+		if selected.rows != nil {
+			return rewardSet{}, errors.New("Merkl response contains duplicate chain entries")
 		}
-		selected = make(rewardSet, len(entry.Rewards))
+		selected.rows = make(map[common.Address]*wire.MerklReward, len(entry.Rewards))
 		for i := range entry.Rewards {
 			reward := &entry.Rewards[i]
 			token, err := parse.Address(reward.Token.Address)
 			if err != nil {
-				return nil, errors.New("Merkl malformed token address")
+				return rewardSet{}, errors.New("Merkl malformed token address")
 			}
-			if _, duplicate := selected[token]; duplicate {
-				return nil, errors.New("Merkl duplicate reward token")
+			if _, duplicate := selected.rows[token]; duplicate {
+				return rewardSet{}, errors.New("Merkl duplicate reward token")
 			}
-			selected[token] = reward
+			selected.rows[token] = reward
 		}
 	}
 	// Pending rewards have no finalized leaf and must stay out of claim selection.
-	for token, reward := range selected {
+	depth := 0
+	for token, reward := range selected.rows {
+		depth = max(depth, len(reward.Proofs))
 		if reward.Amount != "0" || reward.Claimed != "0" || len(reward.Proofs) != 0 {
 			continue
 		}
 		if _, err := parse.Uint256(reward.Pending); err == nil && reward.Token.Decimals >= 0 && reward.Token.Decimals <= 255 {
-			delete(selected, token)
+			delete(selected.rows, token)
 		}
+	}
+	if len(selected.rows) > 1 && depth > 0 {
+		selected.pairs = &proofCache{levels: make([]proofPair, min(depth, 64))}
 	}
 	return selected, nil
 }
@@ -188,7 +196,7 @@ func (p *Provider) Prepare(ctx context.Context, s provider.Snapshot) (provider.O
 // prepareRewards returns the claim and its total cumulative-minus-claimed delta.
 func (p *Provider) prepareRewards(s provider.Snapshot, selected rewardSet, read func() ([]multicall.Multicall3Result, error)) (provider.Output, *big.Int, error) {
 	for _, token := range p.tokens {
-		if _, ok := selected[token]; !ok {
+		if _, ok := selected.rows[token]; !ok {
 			return provider.Output{}, nil, errAbsentReward
 		}
 	}
@@ -216,7 +224,7 @@ func (p *Provider) prepareRewards(s provider.Snapshot, selected rewardSet, read 
 	defaultLoaded := false
 	claimable := new(big.Int)
 	for i, t := range p.tokens {
-		reward := selected[t]
+		reward := selected.rows[t]
 		amount, e := parse.Uint256(reward.Amount)
 		if e != nil || amount.BitLen() > 208 {
 			return provider.Output{}, nil, errors.New("Merkl cumulative amount exceeds distributor uint208")
@@ -235,7 +243,7 @@ func (p *Provider) prepareRewards(s provider.Snapshot, selected rewardSet, read 
 			return provider.Output{}, nil, errors.New("Merkl proof does not fit approved proofCapacities layout")
 		}
 		proof := claim.fill(i, amount, len(reward.Proofs))
-		if e := fillVerifiedProof(s.Account, t, amount, reward.Proofs, proof, root); e != nil {
+		if e := fillVerifiedProof(s.Account, t, amount, reward.Proofs, proof, root, selected.pairs); e != nil {
 			return provider.Output{}, nil, e
 		}
 		rawClaimed := results[2+2*i].ReturnData

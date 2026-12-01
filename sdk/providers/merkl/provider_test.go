@@ -254,7 +254,7 @@ func TestRewardIndexRejectsAmbiguousOrMalformedRows(t *testing.T) {
 	valid := wire.MerklEntry{Chain: wire.MerklChain{ID: 1}, Rewards: []wire.MerklReward{}}
 	other := valid
 	other.Chain.ID = 2
-	if set, err := indexRewards([]wire.MerklEntry{other, valid}, 1); err != nil || len(set) != 0 {
+	if set, err := indexRewards([]wire.MerklEntry{other, valid}, 1); err != nil || len(set.rows) != 0 {
 		t.Fatal(set, err)
 	}
 	if _, err := indexRewards([]wire.MerklEntry{valid, other, valid}, 1); err == nil {
@@ -293,7 +293,7 @@ func TestClaimRejectsInvalidCumulativeState(t *testing.T) {
 			reward := wire.MerklReward{Amount: "20", Claimed: "0", Pending: "0", Token: wire.MerklToken{Address: token.Hex()}}
 			values := replies()
 			tc.change(&reward, &values)
-			out, _, err := p.prepareRewards(provider.Snapshot{Account: user}, rewardSet{token: &reward}, func() ([]multicall.Multicall3Result, error) { return values, nil })
+			out, _, err := p.prepareRewards(provider.Snapshot{Account: user}, rewardSet{rows: map[common.Address]*wire.MerklReward{token: &reward}}, func() ([]multicall.Multicall3Result, error) { return values, nil })
 			if err == nil || errors.Is(err, provider.ErrNotReady) || len(out.Actions) != 0 {
 				t.Fatal(out, err)
 			}
@@ -387,12 +387,12 @@ func TestStandaloneClaimHonorsPinnedToken(t *testing.T) {
 	p := &Automatic{}
 	// A ready reward for another asset is insufficient. The provider must
 	// return idle without trying a getter or substituting that token.
-	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{other: {}}); len(outputs) != 0 || !errors.Is(err, provider.ErrNotReady) {
+	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{rows: map[common.Address]*wire.MerklReward{other: {}}}); len(outputs) != 0 || !errors.Is(err, provider.ErrNotReady) {
 		t.Fatal(outputs, err)
 	}
 	// A matching token reaches carrier validation. Errors must surface without
 	// creating an execution or becoming an idle outcome.
-	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{wanted: {}}); len(outputs) != 0 || err == nil || errors.Is(err, provider.ErrNotReady) {
+	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{rows: map[common.Address]*wire.MerklReward{wanted: {}}}); len(outputs) != 0 || err == nil || errors.Is(err, provider.ErrNotReady) {
 		t.Fatal(outputs, err)
 	}
 }

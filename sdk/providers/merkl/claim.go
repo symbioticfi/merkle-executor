@@ -104,14 +104,36 @@ func startProof(user, token common.Address, amount *big.Int) *proofHasher {
 	return p
 }
 
-func (p *proofHasher) add(sibling []byte) {
+// Keep at most one sorted pair per tree level for this inventory. Siblings
+// near each other in an API response commonly share ancestors; an unrelated
+// proof just replaces the previous pair. Root comparison still runs per claim.
+type proofPair struct {
+	left, right, digest common.Hash
+	valid               bool
+}
+type proofCache struct {
+	mu     sync.Mutex
+	levels []proofPair
+}
+
+func (p *proofHasher) add(sibling []byte, pair *proofPair) {
 	left, right := p.hash[:], sibling
 	if bytes.Compare(left, right) > 0 {
 		left, right = right, left
 	}
+	if pair != nil {
+		if pair.valid && pair.left == common.Hash(left) && pair.right == common.Hash(right) {
+			p.hash = pair.digest
+			return
+		}
+		pair.left, pair.right = common.Hash(left), common.Hash(right)
+	}
 	copy(p.input[:32], left)
 	copy(p.input[32:64], right)
 	p.digest(p.input[:64])
+	if pair != nil {
+		pair.digest, pair.valid = p.hash, true
+	}
 }
 
 func (p *proofHasher) digest(data []byte) {
@@ -128,16 +150,20 @@ func VerifyProof(user, token common.Address, amount *big.Int, proof [][32]byte, 
 	p := startProof(user, token, amount)
 	defer proofHashers.Put(p)
 	for i := range proof {
-		p.add(proof[i][:])
+		p.add(proof[i][:], nil)
 	}
 	return p.hash == root
 }
 
 // Verify while writing API proof words into the final reserved calldata. The
 // buffer belongs to this preparation and is discarded on any decoding error.
-func fillVerifiedProof(user, token common.Address, amount *big.Int, raw []string, dst []byte, root common.Hash) error {
+func fillVerifiedProof(user, token common.Address, amount *big.Int, raw []string, dst []byte, root common.Hash, cache *proofCache) error {
 	p := startProof(user, token, amount)
 	defer proofHashers.Put(p)
+	if cache != nil {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+	}
 	for i, s := range raw {
 		if len(s) != 66 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
 			return errors.New("expected bytes32 hex")
@@ -146,7 +172,11 @@ func fillVerifiedProof(user, token common.Address, amount *big.Int, raw []string
 		if _, err := hex.Decode(word, []byte(s[2:])); err != nil {
 			return errors.New("expected bytes32 hex")
 		}
-		p.add(word)
+		var pair *proofPair
+		if cache != nil && i < len(cache.levels) {
+			pair = &cache.levels[i]
+		}
+		p.add(word, pair)
 	}
 	if p.hash != root {
 		return errors.New("Merkl proof does not match effective on-chain root")
