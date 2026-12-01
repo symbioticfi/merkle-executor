@@ -115,7 +115,9 @@ change ownership after a broadcast attempt.
 vault-solver's Merkle integrations. Each Merkle solver process configures its own signer and manager, then
 explicitly initializes and starts it. Distinct signers across processes are a
 trusted deployment assumption. Send APIs and keeper sender views use the same
-nonce, fee and receipt implementation. A sending endpoint that reports a nonce
+nonce, fee and receipt implementation. Bundle delivery logs identify the first
+signed transaction, the target block and whether a relay acknowledged the
+submission. A sending endpoint that reports a nonce
 below an observed receipt is polled within the signing deadline. For inclusion
 confirmation, the receipt-height header is the canonical witness. Constructors
 start no workers. Existing order or claim discovery and priority stay with solver

@@ -155,7 +155,7 @@ func (m *Manager) broadcastGroup(ctx context.Context, members []*work, txs []*ty
 		}
 		target = m.automaticBundleTarget(ctx, head, time.Time{})
 	}
-	err := m.cfg.BundleRouter.Broadcast(ctx, txs, target)
+	err := m.deliverBundle(ctx, txs, target, members[0].req, "group", false)
 	for _, w := range members {
 		w.owned.recordBundleBlock(target.BlockNumber)
 		m.Metrics.broadcast(w.req, "group", err)
@@ -186,7 +186,7 @@ func (m *Manager) rebroadcastBundleGroup(ctx context.Context, head *work, tx *ty
 		txs = append(txs, a.tx)
 		pending.recordBundleBlock(target.BlockNumber)
 	}
-	err := m.cfg.BundleRouter.Broadcast(ctx, txs, target)
+	err := m.deliverBundle(ctx, txs, target, head.req, kind, false)
 	m.Metrics.broadcast(head.req, kind, err)
 	return err
 }

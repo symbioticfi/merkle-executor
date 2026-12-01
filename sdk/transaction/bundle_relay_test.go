@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/go-logr/logr/funcr"
 )
 
 const builderACK = `"0x0100000000000000000000000000000000000000000000000000000000000000"`
@@ -138,5 +139,40 @@ func TestBuilderRoutesReceiveIdenticalSignedBytes(t *testing.T) {
 		if err != nil || !pub.Equal(&key.PublicKey) {
 			t.Fatalf("invalid header signer: %v", err)
 		}
+	}
+}
+
+func TestBundleDeliveryLogsTargetAndAcknowledgment(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := builderTransaction(t, key, 4, 1)
+	for _, tc := range []struct{ response, outcome string }{
+		{builderACK, "acknowledged"},
+		{"null", "unacknowledged"},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			router, err := NewBundleRouter(1, []string{"https://builder.invalid"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			builderFixture(t, router, func(builderTestCall) string { return tc.response })
+			var logged string
+			manager := &Manager{cfg: Config{BundleRouter: router}, log: funcr.NewJSON(func(line string) { logged = line }, funcr.Options{})}
+			target := BundleTarget{BlockNumber: 102, Latest: time.Now().Add(time.Second)}
+			err = manager.broadcast(t.Context(), tx, Request{Solver: "solver", Label: "sign", Bundle: target}, "initial", false)
+			if (err == nil) != (tc.outcome == "acknowledged") {
+				t.Fatalf("unexpected relay result: %v", err)
+			}
+			var fields struct {
+				Hash        string `json:"hash"`
+				TargetBlock uint64 `json:"targetBlock"`
+				Outcome     string `json:"outcome"`
+			}
+			if err := json.Unmarshal([]byte(logged), &fields); err != nil || fields.Hash != tx.Hash().Hex() || fields.TargetBlock != 102 || fields.Outcome != tc.outcome {
+				t.Fatalf("missing delivery evidence for %s: %s", tc.outcome, logged)
+			}
+		})
 	}
 }
