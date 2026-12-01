@@ -57,10 +57,10 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			block = new(big.Int).SetUint64(result.Prepared.Snapshot.BlockNumber)
 		}
 	}
-	if block == nil {
-		return ExecutionPlan{}, candidateFailures(failures)
-	}
 	batch.Failures = failures
+	if block == nil {
+		return batch, candidateFailures(failures)
+	}
 	forwarded := p.Sender != (common.Address{}) && p.Sender != p.Caller
 	if supportsBatch && len(strategies) > 1 && !forwarded {
 		delegated, err = recipes.SupportsDelegatedBatch(ctx, reader, p.Caller, block)

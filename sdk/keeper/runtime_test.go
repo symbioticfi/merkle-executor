@@ -521,3 +521,64 @@ func TestConfirmedMembersRetainReceiptOnlyForSettlementTasks(t *testing.T) {
 		t.Fatal("expected one privately owned receipt shared by the two task members")
 	}
 }
+
+func TestKeeperGroupReplansOnlyAfterDefiniteNonInclusion(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cause        error
+		busy, retain bool
+	}{
+		{"confirmed bundle expiry", transaction.ErrBundleExpired, false, false},
+		{"superseded by confirmed nonce", transaction.ErrNonceConsumed, false, false},
+		{"nonce observation still pending", transaction.ErrNonceConsumed, true, true},
+		{"ambiguous observation", context.DeadlineExceeded, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, _, _ := runtimeHarness(t)
+			sender := &runtimeGroupSender{}
+			k.Sender = sender
+			if err := k.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			ticket := sender.tickets[0]
+			ticket.busy, ticket.pollErr = tc.busy, tc.cause
+			if err := k.Tick(t.Context()); !errors.Is(err, tc.cause) {
+				t.Fatalf("poll error %v", err)
+			}
+			if k.Pending() != tc.retain || len(sender.group) != 1 {
+				t.Fatalf("pending=%t submissions=%d", k.Pending(), len(sender.group))
+			}
+			if !tc.retain {
+				if err := k.Tick(t.Context()); err != nil || len(sender.group) != 2 {
+					t.Fatalf("fresh group after definitive outcome: submissions=%d err=%v", len(sender.group), err)
+				}
+			}
+		})
+	}
+}
+
+func TestKeeperRejectsUnusableGroupReceiptWithoutLosingOwnership(t *testing.T) {
+	for _, mode := range []string{"missing execution", "mismatched hash", "invalid block"} {
+		t.Run(mode, func(t *testing.T) {
+			k, _, _ := runtimeHarness(t)
+			sender := &runtimeGroupSender{}
+			k.Sender = sender
+			if err := k.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			receipt := confirmedResult()
+			switch mode {
+			case "missing execution":
+				receipt.Execution = nil
+			case "mismatched hash":
+				receipt.Hash = common.Hash{99}
+			case "invalid block":
+				receipt.Execution.BlockNumber = nil
+			}
+			sender.tickets[0].result = receipt
+			if err := k.Tick(t.Context()); err == nil || !k.Pending() || len(k.settlements) != 0 || len(sender.group) != 1 {
+				t.Fatalf("receipt outcome err=%v pending=%t settlements=%d submissions=%d", err, k.Pending(), len(k.settlements), len(sender.group))
+			}
+		})
+	}
+}

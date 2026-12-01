@@ -107,7 +107,10 @@ func (k *Keeper) pollGroup(ctx context.Context, visited map[string]bool) []error
 			if !done {
 				remaining = append(remaining, owned)
 			}
-		} else if owned.ticket.Busy() || owned.ticket.Signed() {
+		} else if owned.ticket.Busy() || (owned.ticket.Signed() && !errors.Is(err, transaction.ErrBundleExpired) && !errors.Is(err, transaction.ErrNonceConsumed)) {
+			// Keep a signed ticket through ambiguous polls. A closed ticket can
+			// release its owner when expiry or a confirmed competing nonce proves
+			// this request can no longer land.
 			remaining = append(remaining, owned)
 		}
 		if err != nil && !errors.Is(err, transaction.ErrBusy) {

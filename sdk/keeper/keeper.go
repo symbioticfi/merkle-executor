@@ -78,6 +78,12 @@ func (k *Keeper) Tick(ctx context.Context) error {
 		operation, cancel := context.WithTimeout(ctx, k.OperationTimeout)
 		defer cancel()
 		plan, err := k.Planner.PrepareExecution(operation, k.Strategies)
+		idle := onlyNotReady(err)
+		if idle {
+			// An idle schedule has no envelope. Its individual candidate errors
+			// still need to reach the host, including errors joined with idle.
+			err = nil
+		}
 		var failures []error
 		selected := make(map[string]bool, len(plan.Members))
 		for _, member := range plan.Members {
@@ -89,19 +95,16 @@ func (k *Keeper) Tick(ctx context.Context) error {
 			switch {
 			case failure != nil:
 				k.observe(name, failure)
-				if !errors.Is(err, failure) {
+				if !errors.Is(err, failure) && !onlyNotReady(failure) {
 					failures = append(failures, failure)
 				}
+			case idle:
+				k.observe(name, provider.ErrNotReady)
 			case err == nil && selected[name]:
 				k.observe(name, nil)
-			case errors.Is(err, provider.ErrNotReady):
-				k.observe(name, err)
 			}
 		}
-		if errors.Is(err, provider.ErrNotReady) {
-			return nil
-		}
-		if err == nil {
+		if err == nil && !idle {
 			k.Log.Info("execution simulation succeeded", "executors", len(plan.Members))
 		}
 		return errors.Join(append(failures, err)...)
@@ -333,9 +336,26 @@ func (k *Keeper) advance(ctx context.Context, work *settlement) error {
 	return nil
 }
 
+// Wrapped idle errors are normal scheduling outcomes. A joined error can also
+// contain an independent failure that must reach the observer and host.
+func onlyNotReady(err error) bool {
+	if !errors.Is(err, provider.ErrNotReady) {
+		return false
+	}
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		for _, cause := range joined.Unwrap() {
+			if !onlyNotReady(cause) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (k *Keeper) observe(name string, err error) {
 	outcome := "ok"
-	if errors.Is(err, provider.ErrNotReady) {
+	if onlyNotReady(err) {
 		outcome = "idle"
 	} else if err != nil {
 		outcome = "error"

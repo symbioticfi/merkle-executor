@@ -57,6 +57,9 @@ func TestCompositionIncludesStaticAndOtherProviders(t *testing.T) {
 		{"mixed provider duplicate", []common.Address{target, target}, []map[string]common.Address{{"0:0": target}, nil}, false},
 		{"unrelated interleaving", []common.Address{target, other, target}, []map[string]common.Address{{"0:0": target, "2:0": target}}, true},
 		{"ordered two target owner", []common.Address{target, other}, []map[string]common.Address{{"0:0": target, "1:0": other}}, true},
+		{"zero target", []common.Address{target}, []map[string]common.Address{{"0:0": {}}}, false},
+		{"overlapping owners", []common.Address{target, target}, []map[string]common.Address{{"0:0": target}, {"1:0": target}}, false},
+		{"duplicate position", []common.Address{target, other}, []map[string]common.Address{{"0:0": target}, {"0:0": other}}, false},
 		{"wrong target", []common.Address{other}, []map[string]common.Address{{"0:0": target}}, false},
 		{"missing action", []common.Address{target}, []map[string]common.Address{{"1:0": target}}, false},
 	} {
