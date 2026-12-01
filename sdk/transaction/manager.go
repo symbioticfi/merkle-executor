@@ -1026,13 +1026,15 @@ func (m *Manager) quote(ctx context.Context, req Request, floor fees) (uint64, f
 	return min(gas+margin, limit), priced, header.Number.Uint64(), list, nil
 }
 func (m *Manager) broadcast(ctx context.Context, tx *types.Transaction, req Request, kind string, private bool) (err error) {
+	if m.cfg.BundleRouter != nil {
+		err = m.deliverBundle(ctx, []*types.Transaction{tx}, req.Bundle, req, kind, private)
+		m.Metrics.broadcast(req, kind, err)
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	defer func() { m.Metrics.broadcast(req, kind, err) }()
-	if m.cfg.BundleRouter != nil {
-		return m.cfg.BundleRouter.broadcast(ctx, []*types.Transaction{tx}, req.Bundle, private)
-	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err = m.backend.SendTransaction(ctx, tx)

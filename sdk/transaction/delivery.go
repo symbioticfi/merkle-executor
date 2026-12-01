@@ -101,6 +101,19 @@ func minTime(a, b time.Time) time.Time {
 	return a
 }
 
+// deliverBundle records the routing outcome on the manager's lifecycle.
+func (m *Manager) deliverBundle(ctx context.Context, txs []*types.Transaction, target BundleTarget, req Request, kind string, private bool) error {
+	err := m.cfg.BundleRouter.broadcast(ctx, txs, target, private)
+	outcome, reason := "acknowledged", ""
+	if err != nil {
+		outcome, reason = "unacknowledged", err.Error()
+	}
+	m.log.Info("transaction bundle delivery", "solver", req.Solver, "label", req.Label, "kind", kind,
+		"hash", txs[0].Hash().Hex(), "transactions", len(txs), "targetBlock", target.BlockNumber,
+		"outcome", outcome, "reason", reason)
+	return err
+}
+
 // expireStrictBundle settles the remaining tickets only when every outstanding
 // delivery window has closed and the account still owns the first unused nonce.
 func (m *Manager) expireStrictBundle(ctx context.Context) bool {
