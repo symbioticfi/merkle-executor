@@ -79,14 +79,14 @@ func (m *Manager) prepareGroup(ctx context.Context, members []*work) ([]*types.T
 			}
 		}
 	}
-	first, err := m.backend.NonceAt(ctx, m.signer.Address(), nil)
+	first, err := m.readMinedNonce(ctx)
 	if err != nil {
 		return nil, protocolio.Failure("read mined nonce for transaction group", err)
 	}
 	if err := m.checkPendingNonce(ctx, first); err != nil {
 		return nil, err
 	}
-	if first < m.nonceFloor || math.MaxUint64-first < uint64(len(members)) {
+	if math.MaxUint64-first < uint64(len(members)) {
 		return nil, errors.New("inconsistent sending nonce for transaction group")
 	}
 

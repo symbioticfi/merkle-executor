@@ -17,22 +17,30 @@ func confirmReceipt(ctx context.Context, chain Backend, receipt *types.Receipt, 
 	if !witnessNumber.IsUint64() {
 		return nil, errors.New("confirmation height overflows")
 	}
-	reads, err := protocolio.ReadGroup(ctx, chain, protocolio.ReadRequest{Kind: protocolio.ReadHeader}, protocolio.ReadRequest{Kind: protocolio.ReadHeader, Block: witnessNumber})
+	// A numbered header at the receipt height proves inclusion without a
+	// separate latest-head read, which can lag on a different RPC replica.
+	requests := []protocolio.ReadRequest{{Kind: protocolio.ReadHeader, Block: witnessNumber}}
+	if depth != 0 {
+		requests = append(requests, protocolio.ReadRequest{Kind: protocolio.ReadHeader})
+	}
+	reads, err := protocolio.ReadGroup(ctx, chain, requests...)
 	if err != nil {
 		return nil, protocolio.Failure("read confirmation headers", err)
 	}
-	headResult := reads.At(0)
-	head, err := headResult.Header, headResult.Err
-	if err != nil {
-		return nil, protocolio.Failure("read confirmation head", err)
+	if depth != 0 {
+		headResult := reads.At(1)
+		head, err := headResult.Header, headResult.Err
+		if err != nil {
+			return nil, protocolio.Failure("read confirmation head", err)
+		}
+		if head == nil || head.Number == nil || !head.Number.IsUint64() {
+			return nil, errors.New("invalid confirmation head")
+		}
+		if head.Number.Cmp(witnessNumber) < 0 {
+			return nil, nil
+		}
 	}
-	if head == nil || head.Number == nil || !head.Number.IsUint64() {
-		return nil, errors.New("invalid confirmation head")
-	}
-	if head.Number.Cmp(witnessNumber) < 0 {
-		return nil, nil
-	}
-	witnessResult := reads.At(1)
+	witnessResult := reads.At(0)
 	witness, err := witnessResult.Header, witnessResult.Err
 	if errors.Is(err, ethereum.NotFound) {
 		return nil, nil
