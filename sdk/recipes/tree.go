@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -148,22 +149,42 @@ func decodeHash(value string) (common.Hash, error) {
 	return common.BytesToHash(data), nil
 }
 
+// permissionCheck lives for one Assemble invocation, during which the tree is read-only.
+type permissionCheck struct {
+	leaf     *Leaf
+	maskHash common.Hash
+}
+
+// Sorted siblings have the same first pair and the same path from its parent to the root.
+func (c *permissionCheck) provesSibling(leaf *Leaf) bool {
+	return c != nil && c.leaf != nil && len(leaf.Proof) > 0 && len(c.leaf.Proof) > 0 &&
+		leaf.Proof[0] == c.leaf.Hash && c.leaf.Proof[0] == leaf.Hash &&
+		slices.Equal(leaf.Proof[1:], c.leaf.Proof[1:])
+}
+
 func (tree *Tree) lookup(hash common.Hash) (*Leaf, error) {
+	return tree.lookupAfter(hash, nil)
+}
+
+func (tree *Tree) lookupAfter(hash common.Hash, previous *permissionCheck) (*Leaf, error) {
 	if tree == nil {
 		return nil, errors.New("permission tree required")
 	}
 	for i := range tree.Leaves {
 		leaf := &tree.Leaves[i]
 		if leaf.Hash == hash {
-			derived, err := HashLeaf(*leaf)
+			derived, maskHash, err := hashLeaf(*leaf, previous)
 			if err != nil {
 				return nil, err
 			}
-			if derived != hash || !Proof(tree.Root, hash, leaf.Proof) {
+			if derived != hash || (!previous.provesSibling(leaf) && !Proof(tree.Root, hash, leaf.Proof)) {
 				return nil, errors.New("invalid leaf artifact")
 			}
 			if leaf.Value.Sign() != 0 {
 				return nil, errors.New("recipe managed actions cannot carry native value")
+			}
+			if previous != nil {
+				*previous = permissionCheck{leaf: leaf, maskHash: maskHash}
 			}
 			return leaf, nil
 		}

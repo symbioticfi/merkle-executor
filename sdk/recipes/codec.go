@@ -1,6 +1,7 @@
 package recipes
 
 import (
+	"bytes"
 	"maps"
 	"math/big"
 	"slices"
@@ -60,15 +61,26 @@ func DecodeRecipe(encoded []byte) (Recipe, error) {
 }
 
 func HashLeaf(leaf Leaf) (common.Hash, error) {
+	hash, _, err := hashLeaf(leaf, nil)
+	return hash, err
+}
+
+func hashLeaf(leaf Leaf, previous *permissionCheck) (common.Hash, common.Hash, error) {
 	if leaf.Value == nil || leaf.Value.Sign() < 0 || leaf.Value.BitLen() > 96 {
-		return common.Hash{}, errors.New("leaf value must fit uint96")
+		return common.Hash{}, common.Hash{}, errors.New("leaf value must fit uint96")
 	}
 	if len(leaf.Data) != len(leaf.DataMask) {
-		return common.Hash{}, errors.New("leaf calldata and mask lengths differ")
+		return common.Hash{}, common.Hash{}, errors.New("leaf calldata and mask lengths differ")
 	}
-	masked := make([]byte, len(leaf.Data))
+	masked := leaf.Data
 	for i, b := range leaf.Data {
-		masked[i] = b & ^leaf.DataMask[i]
+		if b&leaf.DataMask[i] != 0 {
+			masked = slices.Clone(leaf.Data)
+			for j := i; j < len(masked); j++ {
+				masked[j] &^= leaf.DataMask[j]
+			}
+			break
+		}
 	}
 	// abi.encode(address,bytes1,bytes32,bytes32) is exactly four words.
 	var preimage [128]byte
@@ -76,12 +88,17 @@ func HashLeaf(leaf Leaf) (common.Hash, error) {
 	if leaf.Value.Sign() != 0 {
 		preimage[32] = 0xff
 	}
-	maskHash := permissionDigest(leaf.DataMask)
+	var maskHash common.Hash
+	if previous != nil && previous.leaf != nil && bytes.Equal(previous.leaf.DataMask, leaf.DataMask) {
+		maskHash = previous.maskHash
+	} else {
+		maskHash = permissionDigest(leaf.DataMask)
+	}
 	dataHash := permissionDigest(masked)
 	copy(preimage[64:96], maskHash[:])
 	copy(preimage[96:], dataHash[:])
 	inner := permissionDigest(preimage[:])
-	return permissionDigest(inner[:]), nil
+	return permissionDigest(inner[:]), maskHash, nil
 }
 
 // Short Merkle preimages use a stack-local Keccak state. In particular, proof

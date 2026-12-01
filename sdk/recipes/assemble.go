@@ -36,13 +36,14 @@ func Assemble(recipe Recipe, tree *Tree, inputs map[uint]string, actions map[str
 	verified := make(map[common.Hash]*Leaf)
 	usedActions := make(map[string]bool)
 	var leaves []common.Hash
+	var previous permissionCheck
 	// A tree is supplied for this invocation. Verify each requested permission
 	// on first use; never retain verification across calls or mutable trees.
 	lookup := func(hash common.Hash) (*Leaf, error) {
 		if leaf := verified[hash]; leaf != nil {
 			return leaf, nil
 		}
-		leaf, err := tree.lookup(hash)
+		leaf, err := tree.lookupAfter(hash, &previous)
 		if err == nil {
 			verified[hash] = leaf
 			leaves = append(leaves, hash)
