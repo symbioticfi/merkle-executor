@@ -111,10 +111,6 @@ type proofPair struct {
 	left, right, digest common.Hash
 	valid               bool
 }
-type proofCache struct {
-	mu     sync.Mutex
-	levels []proofPair
-}
 
 func (p *proofHasher) add(sibling []byte, pair *proofPair) {
 	left, right := p.hash[:], sibling
@@ -157,13 +153,9 @@ func VerifyProof(user, token common.Address, amount *big.Int, proof [][32]byte, 
 
 // Verify while writing API proof words into the final reserved calldata. The
 // buffer belongs to this preparation and is discarded on any decoding error.
-func fillVerifiedProof(user, token common.Address, amount *big.Int, raw []string, dst []byte, root common.Hash, cache *proofCache) error {
+func fillVerifiedProof(user, token common.Address, amount *big.Int, raw []string, dst []byte, root common.Hash, pairs []proofPair) error {
 	p := startProof(user, token, amount)
 	defer proofHashers.Put(p)
-	if cache != nil {
-		cache.mu.Lock()
-		defer cache.mu.Unlock()
-	}
 	for i, s := range raw {
 		if len(s) != 66 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
 			return errors.New("expected bytes32 hex")
@@ -173,8 +165,8 @@ func fillVerifiedProof(user, token common.Address, amount *big.Int, raw []string
 			return errors.New("expected bytes32 hex")
 		}
 		var pair *proofPair
-		if cache != nil && i < len(cache.levels) {
-			pair = &cache.levels[i]
+		if i < len(pairs) {
+			pair = &pairs[i]
 		}
 		p.add(word, pair)
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/big"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -282,8 +281,7 @@ func TestInventoryProofCacheKeepsEveryVerification(t *testing.T) {
 		t.Fatal("missing proof levels", err)
 	}
 	amount := big.NewInt(100)
-	check := func(t *testing.T, i int) {
-		t.Helper()
+	for _, i := range []int{7, 0, 4, 4, 1, 6, 3, 2, 5, 0} {
 		token := common.HexToAddress(rows[i].Token.Address)
 		raw := append([]string(nil), rows[i].Proofs...)
 		dst := make([]byte, len(raw)*32)
@@ -307,11 +305,5 @@ func TestInventoryProofCacheKeepsEveryVerification(t *testing.T) {
 		if err := fillVerifiedProof(account, token, amount, raw, dst, root, set.pairs); err != nil {
 			t.Fatalf("invalid proof affected later valid claim: %v", err)
 		}
-	}
-	for _, i := range []int{7, 0, 4, 4, 1, 6, 3, 2, 5, 0} {
-		check(t, i)
-	}
-	for i := range rows {
-		t.Run(strconv.Itoa(i), func(t *testing.T) { t.Parallel(); check(t, i) })
 	}
 }

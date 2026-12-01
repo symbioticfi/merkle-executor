@@ -52,6 +52,7 @@ type repeatedProbeReader struct {
 	limit, idleAt, duplicateAt int
 	probes, exact, codeReads   int
 	transportFailure           bool
+	malformedAt                int
 }
 
 func (r *repeatedProbeReader) CodeAt(context.Context, common.Address, *big.Int) ([]byte, error) {
@@ -77,6 +78,10 @@ func (r *repeatedProbeReader) CallContractWithCode(_ context.Context, call ether
 	}
 	results := make([][]byte, len(calls))
 	for i := range calls {
+		if r.malformedAt > 0 && i == r.malformedAt {
+			results[i] = []byte{1}
+			continue
+		}
 		value := int64(i + 1)
 		if r.idleAt > 0 && i >= r.idleAt {
 			value = 0
@@ -102,17 +107,23 @@ func TestRepeatedBatchUsesBoundedProbesAndKeepsFirstBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
 		idle, duplicate, want int
-		transport             bool
+		malformed             int
+		wantError             string
 	}{
-		{"gas boundary", 0, 0, 64, false}, {"idle", 5, 0, 5, false}, {"duplicate", 0, 5, 5, false}, {"transport", 0, 0, 0, true},
+		{name: "gas boundary", want: 64},
+		{name: "idle", idle: 5, want: 5},
+		{name: "duplicate", duplicate: 5, want: 5},
+		{name: "transport", wantError: "batch simulation RPC failed"},
+		{name: "malformed result after idle", idle: 2, malformed: 3, wantError: "invalid full execution result"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reader := &repeatedProbeReader{fakeReader: fakeChain(t, r), limit: 64, idleAt: tc.idle, duplicateAt: tc.duplicate, transportFailure: tc.transport}
+			reader := &repeatedProbeReader{fakeReader: fakeChain(t, r), limit: 64, idleAt: tc.idle,
+				duplicateAt: tc.duplicate, transportFailure: tc.name == "transport", malformedAt: tc.malformed}
 			snapshot := Snapshot{Executor: reader.executor, Account: reader.account, Caller: reader.caller, BlockNumber: 10, RecipeHash: hash}
 			batch, err := BatchExecution(t.Context(), reader, snapshot, call, 1_000_000)
-			if tc.transport {
-				if err == nil {
-					t.Fatal("transport failure became a batch boundary")
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || batch != nil {
+					t.Fatalf("invalid simulation became a batch boundary: batch=%x err=%v", batch, err)
 				}
 				return
 			}
@@ -149,7 +160,11 @@ func TestRepeatReadinessIgnoresOnlyApprovalMaintenance(t *testing.T) {
 	if work, err := HasWork(call, returned); err != nil || !work {
 		t.Fatalf("ordinary cleanup work=%v error=%v", work, err)
 	}
-	if work, err := hasWork(call, returned, false); err != nil || work {
+	decoded, err := decodeExecution(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if work, err := decoded.work(returned); err != nil || work != approvalWork {
 		t.Fatalf("repeat cleanup work=%v error=%v", work, err)
 	}
 	inputCall, _ := executorABI.TryPackExecute(nil, [][]byte{step(Add, pack(t, binaryArgs, input(0), literal(1)))}, []*big.Int{literal(1)}, nil)

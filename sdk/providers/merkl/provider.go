@@ -36,7 +36,7 @@ type Config struct {
 // The HTTP response owns the immutable reward rows for this preparation.
 type rewardSet struct {
 	rows  map[common.Address]*wire.MerklReward
-	pairs *proofCache
+	pairs []proofPair // Used serially by the preparation that owns this inventory.
 }
 
 func (set rewardSet) tokens() []string {
@@ -99,7 +99,7 @@ func indexRewards(entries []wire.MerklEntry, chainID int64) (rewardSet, error) {
 		}
 	}
 	if len(selected.rows) > 1 && depth > 0 {
-		selected.pairs = &proofCache{levels: make([]proofPair, min(depth, 64))}
+		selected.pairs = make([]proofPair, min(depth, 64))
 	}
 	return selected, nil
 }

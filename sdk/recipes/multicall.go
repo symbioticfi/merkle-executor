@@ -77,25 +77,40 @@ func simulationFailure(ctx context.Context, err error) error {
 // on the same executor with the same caller; failure reverts the whole batch.
 // It cannot encode management calls, nested batches or different recipes.
 func Multicall(calls [][]byte) ([]byte, error) {
+	if _, err := validateMulticall(calls, nil); err != nil {
+		return nil, err
+	}
+	return packMulticall(calls)
+}
+
+func packMulticall(calls [][]byte) ([]byte, error) {
+	return executorABI.GetABI().Pack("multicall", calls)
+}
+
+// When provided, executions receives the decoded members for result validation.
+func validateMulticall(calls [][]byte, executions []execution) (common.Hash, error) {
 	if len(calls) == 0 {
-		return nil, errors.New("executor batch requires at least one execution")
+		return common.Hash{}, errors.New("executor batch requires at least one execution")
 	}
 	var hash common.Hash
 	for i, call := range calls {
 		decoded, err := decodeExecution(call)
 		if err != nil {
-			return nil, err
+			return common.Hash{}, err
 		}
 		h, err := HashRecipe(decoded.recipe)
 		if err != nil {
-			return nil, err
+			return common.Hash{}, err
 		}
 		if i > 0 && h != hash {
-			return nil, errors.New("executor batch contains different recipes")
+			return common.Hash{}, errors.New("executor batch contains different recipes")
 		}
 		hash = h
+		if executions != nil {
+			executions[i] = decoded
+		}
 	}
-	return executorABI.GetABI().Pack("multicall", calls)
+	return hash, nil
 }
 
 // execution is one structurally valid executor execute call.
@@ -164,7 +179,7 @@ func batchCalls(call []byte) ([][]byte, error) {
 		return nil, errors.New("invalid executor multicall calldata")
 	}
 	calls := decoded[0].([][]byte)
-	if _, err = Multicall(calls); err != nil {
+	if _, err = validateMulticall(calls, nil); err != nil {
 		return nil, err
 	}
 	return calls, nil
@@ -174,7 +189,26 @@ func batchCalls(call []byte) ([][]byte, error) {
 // runs the exact multicall against the unchanged contract; only that calldata
 // may be submitted. No helper contract is deployed on-chain.
 func SimulateBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, calls [][]byte, gas uint64) ([][]byte, error) {
-	return simulateBatch(ctx, reader, snapshot, calls, gas, nil)
+	executions := make([]execution, len(calls))
+	hash, err := validateMulticall(calls, executions)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkBatchProbe(snapshot, hash, gas); err != nil {
+		return nil, err
+	}
+	calldata, err := packMulticall(calls)
+	if err != nil {
+		return nil, err
+	}
+	return simulateBatch(ctx, reader, snapshot, calldata, calls, gas, nil, func(results [][]byte) error {
+		for i, result := range results {
+			if _, err := executions[i].work(result); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func originalExecutorRuntime(ctx context.Context, reader BatchReader, snapshot Snapshot) ([]byte, error) {
@@ -188,28 +222,37 @@ func originalExecutorRuntime(ctx context.Context, reader BatchReader, snapshot S
 	return code, nil
 }
 
-func simulateBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, calls [][]byte, gas uint64, code []byte) ([][]byte, error) {
-	calldata, err := Multicall(calls)
+func simulateBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, calldata []byte, calls [][]byte, gas uint64, code []byte, validate func([][]byte) error) ([][]byte, error) {
+	var results [][]byte
+	var err error
+	forwarded := snapshot.forwarded()
+	if forwarded {
+		results, err = simulateForwarded(ctx, reader, snapshot, calldata, calls, gas)
+	} else {
+		results, err = simulateDirectBatch(ctx, reader, snapshot, calls, gas, code)
+	}
 	if err != nil {
 		return nil, err
 	}
-	// Multicall already validated every execution and checked that all recipes match.
-	first, _ := decodeExecution(calls[0])
-	if err := checkBatchProbe(snapshot, first.recipe, gas); err != nil {
+	if len(results) != len(calls) {
+		return nil, errors.New("stateful batch result count mismatch")
+	}
+	if err = validate(results); err != nil {
 		return nil, err
 	}
-	if snapshot.forwarded() {
-		results, err := simulateForwarded(ctx, reader, snapshot, calldata, calls, gas)
-		if err != nil {
-			return nil, err
+	if !forwarded {
+		block := new(big.Int).SetUint64(snapshot.BlockNumber)
+		if _, err = reader.CallContract(ctx, ethereum.CallMsg{From: snapshot.Caller, To: &snapshot.Executor, Data: calldata, Gas: gas}, block); err != nil {
+			return nil, simulationFailure(ctx, err)
 		}
-		if err = validateBatchResults(calls, results); err != nil {
-			return nil, err
-		}
-		return results, nil
 	}
+	return results, nil
+}
+
+func simulateDirectBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, calls [][]byte, gas uint64, code []byte) ([][]byte, error) {
 	block := new(big.Int).SetUint64(snapshot.BlockNumber)
 	if code == nil {
+		var err error
 		code, err = originalExecutorRuntime(ctx, reader, snapshot)
 		if err != nil {
 			return nil, err
@@ -233,40 +276,15 @@ func simulateBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, c
 	if err != nil {
 		return nil, errors.New("invalid stateful batch result")
 	}
-	results := values[0].([][]byte)
-	if len(results) != len(calls) {
-		return nil, errors.New("stateful batch result count mismatch")
-	}
-	if err = validateBatchResults(calls, results); err != nil {
-		return nil, err
-	}
-	if _, err := reader.CallContract(ctx, ethereum.CallMsg{From: snapshot.Caller, To: &snapshot.Executor, Data: calldata, Gas: gas}, block); err != nil {
-		return nil, simulationFailure(ctx, err)
-	}
-	return results, nil
+	return values[0].([][]byte), nil
 }
 
-func checkBatchProbe(snapshot Snapshot, recipe Recipe, gas uint64) error {
+func checkBatchProbe(snapshot Snapshot, hash common.Hash, gas uint64) error {
 	if gas == 0 {
 		return errors.New("batch simulation requires a transaction gas budget")
 	}
-	hash, err := HashRecipe(recipe)
-	if err != nil {
-		return err
-	}
 	if hash != snapshot.RecipeHash {
 		return errors.New("batch recipe differs from authenticated snapshot")
-	}
-	return nil
-}
-
-// Both probe ABIs return one byte string per call. Validate every member's
-// execute results, including members after an idle gate.
-func validateBatchResults(calls, results [][]byte) error {
-	for i, call := range calls {
-		if _, err := HasWork(call, results[i]); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -284,6 +302,13 @@ func BatchExecution(ctx context.Context, reader BatchReader, snapshot Snapshot, 
 	}
 	if len(decoded.inputs) != 0 || len(decoded.inspection.Inputs) != 0 {
 		return bytes.Clone(call), nil
+	}
+	hash, err := HashRecipe(decoded.recipe)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkBatchProbe(snapshot, hash, gas); err != nil {
+		return nil, err
 	}
 	var code []byte
 	if !snapshot.forwarded() {
@@ -308,26 +333,31 @@ func BatchExecution(ctx context.Context, reader BatchReader, snapshot Snapshot, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var results [][]byte
-		if snapshot.forwarded() && count == 1 {
-			if err := checkBatchProbe(snapshot, decoded.recipe, gas); err != nil {
+		calls := repeatedCalls(call, count)
+		calldata := call
+		if !snapshot.forwarded() || count > 1 {
+			calldata, err = packMulticall(calls)
+			if err != nil {
 				return nil, err
 			}
-			results, err = simulateForwarded(ctx, reader, snapshot, call, [][]byte{call}, gas)
-		} else {
-			results, err = simulateBatch(ctx, reader, snapshot, repeatedCalls(call, count), gas, code)
 		}
+		var selected int
+		var stopped bool
+		_, err = simulateBatch(ctx, reader, snapshot, calldata, calls, gas, code, func(results [][]byte) error {
+			var err error
+			selected, stopped, err = repetitionBoundary(decoded, results)
+			return err
+		})
 		if err != nil {
 			if !BatchRejected(err) || good == 0 {
 				return nil, err
 			}
 			upper = count
 		} else {
-			selected, stopped, err := repetitionBoundary(call, results)
-			if err != nil {
-				return nil, err
-			}
 			if stopped {
+				if selected == 0 {
+					return nil, provider.ErrNotReady
+				}
 				return finish(selected)
 			}
 			good = count
@@ -354,36 +384,35 @@ func repeatedCalls(call []byte, count int) [][]byte {
 	return calls
 }
 
-func repetitionBoundary(call []byte, results [][]byte) (int, bool, error) {
+func repetitionBoundary(decoded execution, results [][]byte) (int, bool, error) {
+	selected, stopped := len(results), false
 	seen := make(map[string]bool, len(results))
 	for i, raw := range results {
-		// Approval maintenance alone cannot justify another financial cycle.
-		work, err := hasWork(call, raw, false)
+		work, err := decoded.work(raw)
 		if err != nil {
 			return 0, false, err
 		}
-		if !work {
-			if i != 0 {
-				return i, true, nil
-			}
-			if ordinary, err := HasWork(call, raw); err != nil {
-				return 0, false, err
-			} else if ordinary {
-				return 1, true, nil
-			}
-			return 0, false, provider.ErrNotReady
+		// An idle or duplicate result limits the selected prefix. Every
+		// remaining result must still be structurally valid.
+		if stopped {
+			continue
 		}
-		if seen[string(raw)] {
-			return i, true, nil
+		// Approval maintenance alone cannot justify another financial cycle.
+		if work != actionWork || seen[string(raw)] {
+			selected, stopped = i, true
+			if i == 0 && work == approvalWork {
+				selected = 1
+			}
+			continue
 		}
 		seen[string(raw)] = true
 	}
-	return len(results), false, nil
+	return selected, stopped, nil
 }
 
 func compactBatch(calls [][]byte) ([]byte, error) {
 	if len(calls) == 1 {
 		return bytes.Clone(calls[0]), nil
 	}
-	return Multicall(calls)
+	return packMulticall(calls)
 }
