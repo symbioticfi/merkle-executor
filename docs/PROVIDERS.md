@@ -106,7 +106,7 @@ and compares the executor's numerical results with the prepared witness. Where t
 outer ABI omits inner return values, including AccessManager forwarding, a separate
 caller probe collects the results for witness and work checks.
 A signed attempt retains its exact bytes in RAM until canonical confirmation.
-The lens targets Cancun and is reproducibly generated with pinned solc 0.8.38.
+The lens targets Cancun and is reproducibly generated with pinned solc 0.8.39.
 `make generate` regenerates it; `make -C sdk verify-lens` checks exact artifacts.
 
 Some valid compositions are explicitly unsupported: a needed READ following an
