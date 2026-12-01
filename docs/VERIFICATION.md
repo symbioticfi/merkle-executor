@@ -91,6 +91,9 @@ The Merkl benchmark assembles claims from fixture inventories with up to 512
 reward proofs. The Aave benchmark resolves shared numerical dependencies with
 up to 12 levels. The results measure local processing without HTTP or RPC latency.
 
+Release and container builds strip symbol and DWARF tables. For a debugger build
+with those tables, use `go build -o bin/merkle-executor ./cmd/merkle-executor`.
+
 ## Generated contract sources
 
 The core ABI source is adapters `codex/bailsec-normalized` at
