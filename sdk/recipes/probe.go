@@ -20,6 +20,7 @@ func ProbePrefix(ctx context.Context, reader provider.Reader, snapshot Snapshot,
 	if err != nil {
 		return nil, nil, err
 	}
+	runtime.AvailableInputs = nil
 	program, err := buildPrefix(prefix, expressions, runtime)
 	if err != nil {
 		return nil, nil, err

@@ -36,6 +36,9 @@ func ValidatePrefix(recipe Recipe, expressions []Value, runtime PrefixRuntime) e
 
 func buildPrefix(recipe Recipe, expressions []Value, runtime PrefixRuntime) (prefixProgram, error) {
 	p := prefixProgram{anchors: map[uint]Value{}}
+	if len(recipe.Steps) > 4096 || len(recipe.Queries) > 4096 {
+		return p, errors.New("recipe prefix exceeds resource bounds")
+	}
 	needed, err := dependencies(recipe, expressions)
 	if err != nil {
 		return p, err
@@ -44,9 +47,6 @@ func buildPrefix(recipe Recipe, expressions []Value, runtime PrefixRuntime) (pre
 	inspection, err := Inspect(recipe)
 	if err != nil {
 		return p, err
-	}
-	if len(recipe.Steps) > 4096 || len(recipe.Queries) > 4096 {
-		return p, errors.New("recipe prefix exceeds resource bounds")
 	}
 	if len(inspection.Inputs) > 0 {
 		p.size = inspection.Inputs[len(inspection.Inputs)-1] + 1
@@ -117,6 +117,12 @@ func buildPrefix(recipe Recipe, expressions []Value, runtime PrefixRuntime) (pre
 	used := map[string]bool{}
 	skipped := map[uint]bool{}
 	for _, i := range runtime.SkipSteps {
+		if i >= end {
+			continue // A probe may receive skips from the rest of the full recipe.
+		}
+		if recipe.Steps[i][0] != Manage || skipped[i] {
+			return p, errors.Errorf("invalid skipped Manage step %d in prefix", i)
+		}
 		skipped[i] = true
 	}
 	for _, slot := range inspection.Slots {
@@ -158,22 +164,13 @@ func buildPrefix(recipe Recipe, expressions []Value, runtime PrefixRuntime) (pre
 			return p, err
 		}
 	}
-	// Numeric dependencies may contain anchored Inputs inside arithmetic/queries.
-	visited := map[uint]bool{}
-	for len(visited) < len(p.needed) {
-		index := uint(0)
-		found := false
-		for candidate := uint(0); candidate < uint(len(recipe.Steps)); candidate++ {
-			if p.needed[candidate] && !visited[candidate] {
-				index = candidate
-				found = true
-				break
-			}
+	// Each anchor can only introduce earlier numerical dependencies. Walking
+	// backwards visits new dependencies without rescanning the whole prefix.
+	for i := int(end) - 1; i >= 0; i-- {
+		index := uint(i)
+		if !p.needed[index] {
+			continue
 		}
-		if !found {
-			return p, errors.New("invalid numeric dependency closure")
-		}
-		visited[index] = true
 		operands, err := Operands(recipe, index)
 		if err != nil {
 			return p, err

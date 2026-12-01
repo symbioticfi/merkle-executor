@@ -518,3 +518,26 @@ func TestManagedActionIdentityAndTreeScope(t *testing.T) {
 		t.Fatal("accepted modified permission preimage")
 	}
 }
+
+func TestAssemblyRejectsInvalidManageBindingsAndRuntimeInputs(t *testing.T) {
+	tree := singleTree(t)
+	leaf := tree.Leaves[0]
+	unknown := common.Hash{99}
+	approve := step(Approve, pack(t, approveArgs, input(0), leaf.Target, common.HexToAddress("0x1234"), leaf.Hash))
+	for _, bad := range []struct {
+		name   string
+		r      Recipe
+		inputs map[uint]string
+	}{
+		{"invalid input amount", Recipe{Steps: [][]byte{approve}}, map[uint]string{0: "-1"}},
+		{"unequal leaf and binding vectors", Recipe{Steps: [][]byte{step(Manage, pack(t, manageArgs, literal(1), [][32]byte{leaf.Hash}, [][]*big.Int{}))}}, nil},
+		{"binding with unsupported value source", Recipe{Steps: [][]byte{manageStep(t, leaf.Hash, literal(1), []*big.Int{binding(36, new(big.Int).Lsh(big.NewInt(3), 216))})}}, nil},
+	} {
+		if data, used, err := Assemble(bad.r, tree, bad.inputs, nil, nil); err == nil || len(data) != 0 || len(used) != 0 {
+			t.Fatal("invalid assembly", bad.name, err)
+		}
+	}
+	if actions, err := ManagedActions(Recipe{Steps: [][]byte{approve, manageStep(t, unknown, literal(1), nil)}}, tree); err == nil || actions != nil {
+		t.Fatal("missing permission accepted", actions, err)
+	}
+}

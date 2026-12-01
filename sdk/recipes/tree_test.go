@@ -3,6 +3,8 @@ package recipes
 import (
 	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -56,6 +58,11 @@ func TestTreeRejectsEveryInvalidLeaf(t *testing.T) {
 		"overflow native value": func(d, l map[string]any) { l["value"] = new(big.Int).Lsh(big.NewInt(1), 96).String() },
 		"two formats":           func(d, l map[string]any) { d["leaves"] = d["calls"] },
 		"bad chain":             func(d, l map[string]any) { d["chainId"] = 0 },
+		"short leaf hash":       func(d, l map[string]any) { l["hash"] = "0x01" },
+		"malformed target":      func(d, l map[string]any) { l["target"] = "unknown" },
+		"malformed calldata":    func(d, l map[string]any) { l["data"] = "0xz" },
+		"malformed mask":        func(d, l map[string]any) { l["dataMask"] = "0xz" },
+		"malformed proof word":  func(d, l map[string]any) { l["proof"] = []string{"0x0"} },
 		"bad account":           func(d, l map[string]any) { d["account"] = "0x01" },
 	}
 	for name, mutate := range cases {
@@ -141,5 +148,36 @@ func TestSiblingVerificationChecksTheEntireProofAndLeaf(t *testing.T) {
 				t.Fatal("failed verification affected the next valid sibling", err)
 			}
 		})
+	}
+}
+
+func TestTreeInputFailures(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{dir, filepath.Join(dir, "missing.json")} {
+		if tree, err := LoadTree(name); err == nil || tree != nil {
+			t.Fatal("unreadable tree", name, err)
+		}
+	}
+	oversized := filepath.Join(dir, "oversized.json")
+	if err := os.WriteFile(oversized, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(oversized, (64<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTree(oversized); err == nil || err.Error() != "tree exceeds 64 MiB" {
+		t.Fatal("oversized tree was not rejected before decoding", err)
+	}
+	if tree, err := DecodeTree([]byte("{")); err == nil || tree != nil {
+		t.Fatal("malformed document accepted")
+	}
+	var tree *Tree
+	if _, err := tree.lookup(common.Hash{}); err == nil {
+		t.Fatal("missing tree accepted")
+	}
+	tree = singleTree(t)
+	tree.Leaves[0].Value = nil
+	if _, err := tree.lookup(tree.Leaves[0].Hash); err == nil {
+		t.Fatal("unverified native value accepted")
 	}
 }

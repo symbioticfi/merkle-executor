@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/go-errors/errors"
+	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 )
 
 type fakeReader struct {
@@ -183,6 +184,11 @@ func TestDiscoverRejectsWrongEventEvidence(t *testing.T) {
 		"forged body": func(r *fakeReader) {
 			r.logs[0].Data = pack(t, executorABI.GetABI().Events["SetRecipe"].Inputs.NonIndexed(), [][]byte{{1}}, [][]byte{})
 		},
+		"malformed event body": func(r *fakeReader) { r.logs[0].Data = []byte{1} },
+		"invalid committed opcode": func(r *fakeReader) {
+			r.logs = []types.Log{r.recipeLog(t, Recipe{Steps: [][]byte{{255}}}, 4)}
+			r.recipeHash = r.logs[0].Topics[1]
+		},
 		"unconfigured":  func(r *fakeReader) { r.recipeHash = common.Hash{} },
 		"future recipe": func(r *fakeReader) { r.recipeBlock = 11 },
 	}
@@ -285,5 +291,56 @@ func TestSharedDiscoveryRejectsMalformedHeaders(t *testing.T) {
 				t.Fatal("malformed shared discovery header accepted")
 			}
 		})
+	}
+}
+
+func TestSnapshotRejectsCorruptMetadataAtEachRead(t *testing.T) {
+	f := fakeChain(t, Recipe{})
+	header := f.headers[f.head]
+	for index, method := range []string{"account", "caller", "recipeHash", "recipeBlock"} {
+		for _, mode := range []string{"error", "short"} {
+			t.Run(method+"/"+mode, func(t *testing.T) {
+				_, err := decodeExecutorSnapshot(f.executor, f.account, header, func(i int) ([]byte, error) {
+					if i == index {
+						if mode == "error" {
+							return nil, errors.New("node unavailable")
+						}
+						return []byte{1}, nil
+					}
+					req := snapshotRequests(f.executor, header.Number)[i]
+					return f.CallContract(t.Context(), req.Call, req.Block)
+				})
+				if err == nil {
+					t.Fatal("invalid snapshot accepted")
+				}
+			})
+		}
+	}
+	for _, v := range []struct {
+		i     int
+		value []byte
+	}{
+		{0, make([]byte, 32)},
+		{3, new(big.Int).Lsh(big.NewInt(1), 48).FillBytes(make([]byte, 32))},
+	} {
+		_, err := decodeExecutorSnapshot(f.executor, f.account, header, func(i int) ([]byte, error) {
+			if i == v.i {
+				return v.value, nil
+			}
+			req := snapshotRequests(f.executor, header.Number)[i]
+			return f.CallContract(t.Context(), req.Call, req.Block)
+		})
+		if err == nil {
+			t.Fatal("invalid getter accepted", v.i)
+		}
+	}
+	if _, err := decodeExecutorSnapshot(common.Address{}, f.account, header, nil); err == nil {
+		t.Fatal("zero executor accepted")
+	}
+	if _, err := decodeSnapshotRoot(Snapshot{}, []byte{1}, nil); err == nil {
+		t.Fatal("truncated root accepted")
+	}
+	if err := verifyRoleResults([]common.Hash{{1}}, func(int) protocolio.ReadResult { return protocolio.ReadResult{Data: []byte{1}} }); err == nil {
+		t.Fatal("truncated role accepted")
 	}
 }

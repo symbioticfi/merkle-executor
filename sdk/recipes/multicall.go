@@ -193,18 +193,20 @@ func simulateBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, c
 	if err != nil {
 		return nil, err
 	}
-	if gas == 0 {
-		return nil, errors.New("batch simulation requires a transaction gas budget")
-	}
-	for _, call := range calls {
-		decoded, _ := decodeExecution(call)
-		hash, _ := HashRecipe(decoded.recipe)
-		if hash != snapshot.RecipeHash {
-			return nil, errors.New("batch recipe differs from authenticated snapshot")
-		}
+	// Multicall already validated every execution and checked that all recipes match.
+	first, _ := decodeExecution(calls[0])
+	if err := checkBatchProbe(snapshot, first.recipe, gas); err != nil {
+		return nil, err
 	}
 	if snapshot.forwarded() {
-		return simulateForwarded(ctx, reader, snapshot, calldata, calls, gas)
+		results, err := simulateForwarded(ctx, reader, snapshot, calldata, calls, gas)
+		if err != nil {
+			return nil, err
+		}
+		if err = validateBatchResults(calls, results); err != nil {
+			return nil, err
+		}
+		return results, nil
 	}
 	block := new(big.Int).SetUint64(snapshot.BlockNumber)
 	if code == nil {
@@ -235,15 +237,38 @@ func simulateBatch(ctx context.Context, reader BatchReader, snapshot Snapshot, c
 	if len(results) != len(calls) {
 		return nil, errors.New("stateful batch result count mismatch")
 	}
-	for i, call := range calls {
-		if _, err := HasWork(call, results[i]); err != nil {
-			return nil, err
-		}
+	if err = validateBatchResults(calls, results); err != nil {
+		return nil, err
 	}
 	if _, err := reader.CallContract(ctx, ethereum.CallMsg{From: snapshot.Caller, To: &snapshot.Executor, Data: calldata, Gas: gas}, block); err != nil {
 		return nil, simulationFailure(ctx, err)
 	}
 	return results, nil
+}
+
+func checkBatchProbe(snapshot Snapshot, recipe Recipe, gas uint64) error {
+	if gas == 0 {
+		return errors.New("batch simulation requires a transaction gas budget")
+	}
+	hash, err := HashRecipe(recipe)
+	if err != nil {
+		return err
+	}
+	if hash != snapshot.RecipeHash {
+		return errors.New("batch recipe differs from authenticated snapshot")
+	}
+	return nil
+}
+
+// Both probe ABIs return one byte string per call. Validate every member's
+// execute results, including members after an idle gate.
+func validateBatchResults(calls, results [][]byte) error {
+	for i, call := range calls {
+		if _, err := HasWork(call, results[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // BatchExecution extends a prepared execution while its live actions make
@@ -285,6 +310,9 @@ func BatchExecution(ctx context.Context, reader BatchReader, snapshot Snapshot, 
 		}
 		var results [][]byte
 		if snapshot.forwarded() && count == 1 {
+			if err := checkBatchProbe(snapshot, decoded.recipe, gas); err != nil {
+				return nil, err
+			}
 			results, err = simulateForwarded(ctx, reader, snapshot, call, [][]byte{call}, gas)
 		} else {
 			results, err = simulateBatch(ctx, reader, snapshot, repeatedCalls(call, count), gas, code)
