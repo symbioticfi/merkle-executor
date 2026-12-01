@@ -19,9 +19,11 @@ No schema or endpoint is fetched automatically during a normal build.
   requires self/operator authorization and supports recipient overrides. Operators
   must verify the actual configured proxy implementation matches this subset.
   The provider accepts plain `claim`, including a nested account-capability call,
-  and fills authorized token, amount, proof-length and proof words only. It checks
-  the proof and recipient against pinned distributor state. Recipe guards remain
-  unchanged. `sdk/providers/merkl/testdata/generate-frontend.mjs` exports the current
+  and fills authorized token, amount, proof-length and proof words only. It verifies
+  the proof and recipient against pinned distributor state. The fixed-capacity
+  encoder leaves unused proof words zero-filled to preserve the committed layout.
+  [Codec tests](../providers/merkl/claim_test.go) compare its bytes with the vendored
+  distributor binding. `sdk/providers/merkl/testdata/generate-frontend.mjs` exports the current
   lending-claim permission and recipe, recording its source hash and revision.
   `cmd/merkle-executor/testdata/merkl/RecipeCapability.sol` is
   `forge flatten` output of adapters `0427c657375512a87158010c323556739fe96d1b`

@@ -1,0 +1,206 @@
+package merkl
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math/big"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	binding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
+	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
+	"github.com/symbioticfi/merkle-executor/sdk/recipes"
+)
+
+func TestClaimEncodingMatchesBinding(t *testing.T) {
+	account := addr(100)
+	for _, count := range []int{1, 2, 32} {
+		users := make([]common.Address, count)
+		tokens := make([]common.Address, count)
+		capacities := make([]int, count)
+		amounts := make([]*big.Int, count)
+		reserved := make([][][32]byte, count)
+		lengths := make([]int, count)
+		for i := range count {
+			users[i], tokens[i] = account, addr(int64(i+1))
+			capacities[i] = []int{64, 0, 7}[i%3]
+			lengths[i] = capacities[i] - i%(1+capacities[i])
+			amounts[i] = new(big.Int).Lsh(big.NewInt(int64(i+1)), 200)
+			reserved[i] = make([][32]byte, capacities[i])
+			for j := range lengths[i] {
+				reserved[i][j] = crypto.Keccak256Hash([]byte{byte(i), byte(j)})
+			}
+		}
+		reference := binding.NewMerklDistributor().PackClaim(users, tokens, amounts, reserved)
+		head := 4 + int(binary.BigEndian.Uint64(reference[124:132])) + 32
+		buf, err := newClaimBuffer(account, tokens, capacities, len(reference))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, n := range lengths {
+			dst := buf.fill(i, amounts[i], n)
+			for j := range n {
+				copy(dst[32*j:], reserved[i][j][:])
+			}
+			pos := head + int(binary.BigEndian.Uint64(reference[head+32*i+24:]))
+			big.NewInt(int64(n)).FillBytes(reference[pos : pos+32])
+		}
+		if !bytes.Equal(buf.data, reference) {
+			t.Fatalf("%d-token claim changed the binding encoding or unused proof slots", count)
+		}
+	}
+}
+
+func TestProofInputAndIndependentHash(t *testing.T) {
+	account, token := addr(43), addr(5)
+	amount := new(big.Int).Lsh(big.NewInt(1), 198)
+	leaf := crypto.Keccak256Hash(protocolio.AddressWord(account), protocolio.AddressWord(token), protocolio.Word(amount))
+	sibling := common.Hash{255, 6}
+	root := crypto.Keccak256Hash(leaf[:], sibling[:])
+	if bytes.Compare(leaf[:], sibling[:]) > 0 {
+		root = crypto.Keccak256Hash(sibling[:], leaf[:])
+	}
+	for _, raw := range []string{sibling.Hex(), strings.ToUpper(sibling.Hex())} {
+		var dst common.Hash
+		if err := fillVerifiedProof(account, token, amount, []string{raw}, dst[:], root); err != nil || dst != sibling {
+			t.Fatalf("proof %q: %s %v", raw, dst, err)
+		}
+	}
+	for _, raw := range []string{sibling.Hex()[2:], "0x00", "0xg" + sibling.Hex()[3:]} {
+		var dst common.Hash
+		if err := fillVerifiedProof(account, token, amount, []string{raw}, dst[:], root); err == nil {
+			t.Fatalf("accepted malformed proof %q", raw)
+		}
+	}
+	for _, invalid := range []*big.Int{nil, new(big.Int).Neg(amount), new(big.Int).Lsh(big.NewInt(1), 256)} {
+		if VerifyProof(account, token, invalid, nil, leaf) {
+			t.Fatalf("invalid uint256 verified: %v", invalid)
+		}
+	}
+	if !VerifyProof(account, token, amount, nil, leaf) || VerifyProof(token, account, amount, nil, leaf) {
+		t.Fatal("empty-proof verification did not use the account and token from this claim")
+	}
+}
+
+func TestFixedGettersMatchBinding(t *testing.T) {
+	contract := binding.NewMerklDistributor()
+	for n := range 6*32 + 1 {
+		data := bytes.Repeat([]byte{0xaa}, n)
+		root, rootErr := contract.UnpackGetMerkleRoot(data)
+		if getterWords(data, 1) != (rootErr == nil) || (rootErr == nil && root != [32]byte(data[:32])) {
+			t.Fatalf("root decoder differs for %d bytes", n)
+		}
+		claimed, claimedErr := contract.UnpackClaimed(data)
+		if getterWords(data, 3) != (claimedErr == nil) || (claimedErr == nil && claimed.Amount.Cmp(new(big.Int).SetBytes(data[:32])) != 0) {
+			t.Fatalf("claimed decoder differs for %d bytes", n)
+		}
+		want, bindingErr := contract.UnpackClaimRecipient(data)
+		got, err := getterRecipient(data)
+		if got != want || (bindingErr == nil) != (err == nil) {
+			t.Fatalf("recipient decoder differs for %d bytes", n)
+		}
+	}
+}
+
+func TestInvalidClaimReservations(t *testing.T) {
+	for _, tc := range []struct {
+		tokens, caps int
+		capacity     int
+		size         int
+	}{
+		{0, 0, 0, 0}, {33, 33, 0, 0}, {1, 2, 0, 452},
+		{1, 1, -1, 388}, {1, 1, 65, 2500}, {1, 1, 0, 4},
+	} {
+		capacities := make([]int, tc.caps)
+		for i := range capacities {
+			capacities[i] = tc.capacity
+		}
+		if _, err := newClaimBuffer(addr(1), make([]common.Address, tc.tokens), capacities, tc.size); err == nil {
+			t.Fatalf("accepted invalid reservations %+v", tc)
+		}
+	}
+}
+
+func TestCommittedClaimLayout(t *testing.T) {
+	account, distributor := addr(1), addr(2)
+	method := binding.NewMerklDistributor()
+	claim := func(users, tokens []common.Address, amounts []*big.Int, proofs [][][32]byte) []byte {
+		return method.PackClaim(users, tokens, amounts, proofs)
+	}
+	tokens := []common.Address{addr(3), addr(4)}
+	users := []common.Address{account, account}
+	amounts := []*big.Int{big.NewInt(5), big.NewInt(6)}
+	proofs := [][][32]byte{{common.Hash{7}}, nil}
+	valid := claim(users, tokens, amounts, proofs)
+	action := func(target common.Address, data []byte) recipes.ManagedAction {
+		return recipes.ManagedAction{Leaf: recipes.Leaf{Data: data, Target: target}}
+	}
+	layout, err := claimLayoutOf(action(distributor, valid), account)
+	if err != nil || len(layout.tokens) != 2 || len(layout.proofs[0]) != 1 || len(layout.proofs[1]) != 0 {
+		t.Fatalf("invalid multi-token layout: %+v, %v", layout, err)
+	}
+	call := func(target common.Address, data []byte, bindings ...*big.Int) []byte {
+		args, err := nestedCallArgs.Pack(target, data, bindings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append([]byte{recipes.Call}, args...)
+	}
+	guard := func(steps ...[]byte) []byte {
+		args, err := guardedArgs.Pack([][]byte{}, steps, []*big.Int{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(bytes.Clone(guardedSelector), args...)
+	}
+	ref := func(offset int) *big.Int {
+		// A literal binding cannot supply one of the authorized runtime words.
+		return new(big.Int).Lsh(big.NewInt(int64(offset)), 224)
+	}
+	deep := valid
+	for i := range 9 {
+		target := account
+		if i == 0 {
+			target = distributor
+		}
+		deep = guard(call(target, deep))
+	}
+	dirty := bytes.Clone(valid)
+	userAt := 4 + int(binary.BigEndian.Uint64(valid[28:36])) + 32
+	dirty[userAt] = 1
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"short inner ABI", claimSelector},
+		{"mismatched array lengths", claim(users, tokens, amounts, proofs[:1])},
+		{"other user", claim([]common.Address{account, addr(99)}, tokens, amounts, proofs)},
+		{"oversized reserved proof", claim(users, tokens, amounts, [][][32]byte{make([][32]byte, 65), nil})},
+		{"unaligned trailing bytes", append(bytes.Clone(valid), 0xff)},
+		{"noncanonical user", dirty},
+		{"multiple claims", guard(call(distributor, valid), call(distributor, valid))},
+		{"too many wrappers", deep},
+		{"truncated wrapper", guardedSelector},
+		{"trailing wrapper data", append(guard(call(distributor, valid)), 0x12)},
+		{"truncated call", guard([]byte{recipes.Call})},
+		{"trailing call data", guard(append(call(distributor, valid), 0x12))},
+		{"overlapping bindings", guard(call(distributor, valid, ref(4), ref(4)))},
+		{"input token binding", guard(call(distributor, valid, ref(layout.tokenWords[0])))},
+		{"input amount binding", guard(call(distributor, valid, ref(layout.amounts[0])))},
+		{"input length binding", guard(call(distributor, valid, ref(layout.lengths[0])))},
+		{"input proof binding", guard(call(distributor, valid, ref(layout.proofs[0][0])))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := claimLayoutOf(action(account, tc.data), account); err == nil {
+				t.Fatal("accepted invalid claim layout")
+			}
+		})
+	}
+	for _, data := range [][]byte{nil, {1, 2, 3, 4}, guard(nil, []byte{recipes.Min})} {
+		if got, err := claimLayoutOf(action(account, data), account); err != nil || got != nil {
+			t.Fatal(got, err)
+		}
+	}
+}

@@ -77,6 +77,11 @@ func TestAuthenticatedCapacityPreflight(t *testing.T) {
 		unclaimed bool
 	}{
 		{"valid", func(*recipes.Recipe, *recipes.Tree) {}, false, false},
+		{"unrelated selector", func(_ *recipes.Recipe, tree *recipes.Tree) { tree.Leaves[0].Data[0] ^= 1 }, false, true},
+		{"dirty address padding", func(_ *recipes.Recipe, tree *recipes.Tree) { tree.Leaves[0].Data[4] = 1 }, true, false},
+		{"capacity used twice", func(r *recipes.Recipe, _ *recipes.Tree) {
+			r.Steps[0] = instruction(t, recipes.Min, binaryArgs, value(recipes.Input, 0), value(recipes.Input, 0))
+		}, true, false},
 		{"mutable asset", func(_ *recipes.Recipe, tree *recipes.Tree) { tree.Leaves[0].DataMask[35] = 255 }, true, false},
 		{"other account", func(_ *recipes.Recipe, tree *recipes.Tree) { tree.Leaves[0].Data[163] ^= 1 }, true, false},
 		{"stable debt", func(_ *recipes.Recipe, tree *recipes.Tree) { tree.Leaves[0].Data[99] = 1 }, true, false},
@@ -258,5 +263,131 @@ func TestFrontendLendingCapacity(t *testing.T) {
 	}
 	if _, err = recipes.AnchoredInputs(recipe, map[uint]bool{0: true}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCapacityChainPackedOperands(t *testing.T) {
+	// The contract ignores the upper four bytes and trailing ABI data. The full
+	// uint216 below the source determines whether an operand refers to Input(0).
+	step := instruction(t, recipes.Min, binaryArgs, value(recipes.Input, 0), value(recipes.Input, 1))
+	step[1], step[33] = 0xaa, 0xff
+	r := recipes.Recipe{Steps: [][]byte{append(step, 0xee), instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 0), value(recipes.Literal, 5))}}
+	nodes := map[uint]bool{}
+	got, err := capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, nodes)
+	if !got || err != nil || !nodes[0] || !nodes[1] {
+		t.Fatalf("shared membership %v, %v: %v", got, err, nodes)
+	}
+	if again, err := capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, nodes); !again || err != nil {
+		t.Fatalf("cached capacity dependency: %v %v", again, err)
+	}
+	r.Steps[0][6] = 1
+	got, err = capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, map[uint]bool{})
+	if got || err != nil {
+		t.Fatalf("full-width nonzero Input matched: %v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		steps [][]byte
+		index *big.Int
+	}{
+		{"empty step", [][]byte{nil}, big.NewInt(0)},
+		{"truncated operands", [][]byte{step[:64]}, big.NewInt(0)},
+		{"out of range", r.Steps, big.NewInt(2)},
+		{"wide index", r.Steps, new(big.Int).Lsh(big.NewInt(1), 64)},
+		{"cyclic reference", [][]byte{instruction(t, recipes.Min, binaryArgs, value(recipes.Input, 0), value(recipes.Result, 0))}, big.NewInt(0)},
+		{"wide nested index", [][]byte{step, instruction(t, recipes.Min, binaryArgs, value(recipes.Input, 0), new(big.Int).Or(value(recipes.Result, 0), new(big.Int).Lsh(big.NewInt(1), 64)))}, big.NewInt(1)},
+		{"malformed ancestor", [][]byte{nil, instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 0), big.NewInt(0))}, big.NewInt(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := capacityChain(recipes.Recipe{Steps: tc.steps}, recipes.Value{Source: recipes.Result, Value: tc.index}, map[uint]bool{})
+			if err == nil {
+				t.Fatal("invalid capacity dependency accepted")
+			}
+		})
+	}
+}
+
+func TestCapacityPrepareRequiresAuthenticatedRecipeAndPin(t *testing.T) {
+	s, r, tree := capacityFixture(t)
+	reader := &noRPC{}
+	p, err := New(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pin := range []*big.Int{nil, big.NewInt(-1), new(big.Int).Lsh(big.NewInt(1), 65)} {
+		s.BlockNumber = pin
+		if _, err := p.PrepareRecipe(t.Context(), s, r, tree, nil); err == nil {
+			t.Fatalf("accepted invalid pin %v", pin)
+		}
+	}
+	s.BlockNumber = big.NewInt(9)
+	if _, err := p.PrepareRecipe(t.Context(), s, recipes.Recipe{Steps: [][]byte{{255}}}, tree, nil); err == nil {
+		t.Fatal("accepted unknown instruction")
+	}
+	out, err := p.PrepareRecipe(t.Context(), s, recipes.Recipe{}, tree, nil)
+	if err != nil || len(out) != 1 || len(out[0].Inputs) != 0 || reader.calls != 0 {
+		t.Fatalf("unrelated recipe had provider effects: %+v, %v, %d calls", out, err, reader.calls)
+	}
+	reader.raw = pack(t, recipes.Arguments("uint256[]", "bytes"), []*big.Int{big.NewInt(0)}, []byte{1})
+	if _, err := p.PrepareRecipe(t.Context(), s, r, tree, nil); err == nil {
+		t.Fatal("accepted malformed inner capacity reply")
+	}
+}
+
+func TestCapacityBindingsAndHealthOperands(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		source  uint8
+		wantErr bool
+	}{
+		{"direct capacity", recipes.Input, true}, {"literal borrow amount", recipes.Literal, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, r, tree := capacityFixture(t)
+			binding := new(big.Int).Or(new(big.Int).Lsh(big.NewInt(36), 224), value(tc.source, 0))
+			r.Steps[1] = instruction(t, recipes.Manage, manageArgs, value(recipes.Result, 0), [][32]byte{tree.Leaves[0].Hash}, [][]*big.Int{{binding}})
+			req, err := (&Provider{}).RecipeRequirements(s, r, tree)
+			if (err != nil) != tc.wantErr || len(req.Inputs) != 0 {
+				t.Fatal(req, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*recipes.Recipe)
+	}{
+		{"truncated read", func(r *recipes.Recipe) { r.Steps[2] = []byte{recipes.Read} }},
+		{"truncated query", func(r *recipes.Recipe) { r.Queries[0] = []byte{0} }},
+		{"truncated comparison", func(r *recipes.Recipe) { r.Steps[3] = []byte{recipes.LessOrEqual} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, r, tree := capacityFixture(t)
+			actions, err := recipes.ManagedActions(r, tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(&r)
+			if _, err := nativeBorrow(s, r, actions[0]); err == nil {
+				t.Fatal("accepted malformed health floor")
+			}
+		})
+	}
+}
+
+func TestProbeRuntimeIsImmutableAndRejectsMalformedArtifacts(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"Runtime":"0x"}`, `{"Runtime":"0xx"}`, `[]`} {
+		if code, err := decodeProbeRuntime([]byte(raw)); err == nil || code != "" {
+			t.Fatal("invalid code artifact accepted")
+		}
+	}
+	code, err := probeRuntime()
+	if err != nil || len(code) == 0 {
+		t.Fatal(err)
+	}
+	override := []byte(code)
+	override[0] ^= 0xff
+	again, err := probeRuntime()
+	if err != nil || again != code || again[0] == override[0] {
+		t.Fatal("caller mutation changed cached probe code")
 	}
 }
