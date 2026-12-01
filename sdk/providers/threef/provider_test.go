@@ -5,17 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"math/big"
+	"os"
+	"testing"
+
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	account "github.com/symbioticfi/merkle-executor/sdk/bindings/recipecapability"
 	request "github.com/symbioticfi/merkle-executor/sdk/bindings/threefrequest"
 	factory "github.com/symbioticfi/merkle-executor/sdk/bindings/threefrequestsfactory"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 	"github.com/symbioticfi/merkle-executor/sdk/provider"
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
-	"math/big"
-	"os"
-	"testing"
 )
 
 func fixture(t *testing.T) (provider.Snapshot, recipes.Recipe, *recipes.Tree) {
@@ -68,6 +71,9 @@ func TestExactFrontendClaimPermission(t *testing.T) {
 type chainFixture struct {
 	malformed                              []byte
 	batchFailure                           []byte
+	memberFailure                          []byte
+	failedAddress                          common.Address
+	allExist                               bool
 	t                                      *testing.T
 	account, factory                       common.Address
 	count                                  uint64
@@ -81,6 +87,9 @@ type chainFixture struct {
 func (c *chainFixture) CallContract(_ context.Context, m ethereum.CallMsg, b *big.Int) ([]byte, error) {
 	c.t.Helper()
 	c.calls++
+	if len(c.memberFailure) > 0 && bytes.HasPrefix(m.Data, c.memberFailure) {
+		return nil, context.Canceled
+	}
 	if b == nil || b.Int64() != 12 {
 		c.t.Fatal("unpinned read")
 	}
@@ -95,7 +104,10 @@ func (c *chainFixture) CallContract(_ context.Context, m ethereum.CallMsg, b *bi
 		if err != nil {
 			return nil, err
 		}
-		exists := false
+		if v[0].(common.Address) == c.failedAddress {
+			return nil, context.Canceled
+		}
+		exists := c.allExist
 		for i := uint64(0); i < c.count; i++ {
 			exists = exists || v[0].(common.Address) == requestAt(c.factory, i)
 		}
@@ -234,20 +246,22 @@ func TestIncompleteDiscoveryDoesNotEmitAClaim(t *testing.T) {
 	factoryABI := factory.NewThreeFRequestsFactory().GetABI()
 	requestABI := request.NewThreeFRequest().GetABI()
 	for _, tc := range []struct {
-		name                    string
-		malformed, batchFailure []byte
+		name                                   string
+		malformed, batchFailure, memberFailure []byte
 	}{
-		{"factory membership", factoryABI.Methods["isRequest"].ID, nil},
-		{"balance reply", requestABI.Methods["balancesOf"].ID, nil},
-		{"readiness reply", requestABI.Methods["canWithdraw"].ID, nil},
-		{"balance transport", nil, requestABI.Methods["balancesOf"].ID},
-		{"readiness transport", nil, requestABI.Methods["canWithdraw"].ID},
+		{"factory membership", factoryABI.Methods["isRequest"].ID, nil, nil},
+		{"balance reply", requestABI.Methods["balancesOf"].ID, nil, nil},
+		{"readiness reply", requestABI.Methods["canWithdraw"].ID, nil, nil},
+		{"balance transport", nil, requestABI.Methods["balancesOf"].ID, nil},
+		{"readiness transport", nil, requestABI.Methods["canWithdraw"].ID, nil},
+		{"balance member", nil, nil, requestABI.Methods["balancesOf"].ID},
+		{"readiness member", nil, nil, requestABI.Methods["canWithdraw"].ID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			address := requestAt(cfg.Factory, 0)
 			backend := &chainFixture{t: t, account: s.Account, factory: cfg.Factory, count: 1,
 				owned: map[common.Address]bool{address: true}, ready: map[common.Address]bool{address: true},
-				malformed: tc.malformed, batchFailure: tc.batchFailure}
+				malformed: tc.malformed, batchFailure: tc.batchFailure, memberFailure: tc.memberFailure}
 			p, err := NewAutomatic(provider.Deps{Chain: backend})
 			if err != nil {
 				t.Fatal(err)
@@ -256,10 +270,139 @@ func TestIncompleteDiscoveryDoesNotEmitAClaim(t *testing.T) {
 			if err == nil || errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
 				t.Fatalf("incomplete discovery yielded %v (%v)", out, err)
 			}
-			backend.malformed, backend.batchFailure = nil, nil
+			if len(tc.memberFailure) != 0 && !errors.Is(err, context.Canceled) {
+				t.Fatalf("lost canceled member: %v", err)
+			}
+			backend.malformed, backend.batchFailure, backend.memberFailure = nil, nil, nil
 			out, err = p.PrepareRecipe(t.Context(), s, recipe, tree, nil)
 			if err != nil || len(out) != 1 || common.BytesToAddress(out[0].Actions[cfg.Key][cfg.Offset:cfg.Offset+32]) != address {
 				t.Fatalf("retry failed to recover owned request: %+v (%v)", out, err)
+			}
+		})
+	}
+}
+
+func TestInterruptedFactorySearchPreservesLastVerifiedCount(t *testing.T) {
+	s, r, tree := fixture(t)
+	cfg, _, _ := derive(s, r, tree)
+	for _, tc := range []struct {
+		name        string
+		hint, index uint64
+	}{
+		{"first membership", 0, 0},
+		{"exponential bound", 0, 4},
+		{"binary search", 0, 6},
+		{"cached last", 3, 2},
+		{"cached next", 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &chainFixture{t: t, factory: cfg.Factory, account: s.Account, count: 7, failedAddress: requestAt(cfg.Factory, tc.index)}
+			hint := factoryHint{chainID: s.ChainID.String(), factory: cfg.Factory, count: tc.hint}
+			p := &Provider{chain: chain, hint: hint}
+			if n, err := p.count(t.Context(), s, cfg.Factory); !errors.Is(err, context.Canceled) || n != 0 || p.hint != hint {
+				t.Fatalf("interrupted count=%d, hint=%+v, err=%v", n, p.hint, err)
+			}
+			chain.failedAddress = common.Address{}
+			if n, err := p.count(t.Context(), s, cfg.Factory); err != nil || n != 7 || p.hint.count != 7 {
+				t.Fatalf("rediscovery count=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestFactoryMembershipSearchStopsAtNonceBound(t *testing.T) {
+	s, r, tree := fixture(t)
+	cfg, _, _ := derive(s, r, tree)
+	chain := &chainFixture{t: t, factory: cfg.Factory, account: s.Account, allExist: true}
+	p := &Provider{chain: chain}
+	// Every request consumes three consecutive factory nonces from nonce seven.
+	const lastCount = (math.MaxUint64-9)/3 + 1
+	for scan := 0; scan < 2; scan++ {
+		before := chain.factoryReads
+		n, err := p.count(t.Context(), s, cfg.Factory)
+		if err != nil || n != lastCount || (scan == 1 && chain.factoryReads-before != 1) {
+			t.Fatalf("count=%d, reads=%d err=%v", n, chain.factoryReads-before, err)
+		}
+	}
+}
+
+func TestClaimRequiresExactAuthorizedFactoryLayout(t *testing.T) {
+	s, r, tree := fixture(t)
+	actions, err := recipes.ManagedActions(r, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := account.NewRecipeCapability()
+	for _, name := range []string{"wrong owner", "broken capability", "missing query", "invalid query", "zero factory", "trailing calldata"} {
+		t.Run(name, func(t *testing.T) {
+			action := actions[0]
+			switch name {
+			case "wrong owner":
+				action.Leaf.Target = common.Address{1}
+			case "broken capability":
+				action.Leaf.Data = action.Leaf.Data[:100]
+			case "missing query":
+				action.Leaf.Data = binding.PackExecute(nil, nil, nil)
+			case "invalid query":
+				action.Leaf.Data = binding.PackExecute([][]byte{{1, 2, 3}}, nil, nil)
+			case "zero factory":
+				action.Leaf.Data, _ = claimTemplate(s.Account, common.Address{})
+			case "trailing calldata":
+				action.Leaf.Data = append(bytes.Clone(action.Leaf.Data), 0)
+			}
+			if _, _, ok := claimLayout(action, s.Account); ok {
+				t.Fatal("recognized an unauthorized capability")
+			}
+		})
+	}
+}
+
+func TestProviderRecognizesOnlyStandaloneClaims(t *testing.T) {
+	if _, err := NewAutomatic(provider.Deps{}); err == nil {
+		t.Fatal("missing chain accepted")
+	}
+	for _, tc := range []struct {
+		name    string
+		invalid bool
+	}{
+		{"conditional", false},
+		{"extra step", false},
+		{"missing tree", true},
+		{"unpinned", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, r, tree := fixture(t)
+			switch tc.name {
+			case "conditional":
+				r.Steps[0][32] = 0
+			case "extra step":
+				r.Steps = append(r.Steps, r.Steps[0])
+			case "missing tree":
+				tree = nil
+			case "unpinned":
+				s.BlockNumber = nil
+			}
+			chain := &chainFixture{t: t, account: s.Account}
+			p, err := NewAutomatic(provider.Deps{Chain: chain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := p.RecipeRequirements(s, r, tree)
+			if tc.name != "unpinned" && (len(req.Actions) != 0 || (err != nil) != tc.invalid) {
+				t.Fatalf("requirements %+v %v", req, err)
+			}
+			out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
+			if chain.calls != 0 {
+				t.Fatalf("unused claims reader received %d calls", chain.calls)
+			}
+			if tc.invalid {
+				if err == nil || len(out) != 0 {
+					t.Fatalf("invalid recipe produced %+v, err=%v", out, err)
+				}
+				return
+			}
+			if err != nil || len(out) != 1 || len(out[0].Actions) != 0 {
+				t.Fatalf("emitted %+v, err=%v", out, err)
 			}
 		})
 	}
