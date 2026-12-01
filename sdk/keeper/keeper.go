@@ -169,7 +169,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 					delete(k.settlements, strategy.Config.Name)
 					k.next[strategy.Config.Name] = time.Now().Add(strategy.Config.Interval)
 					k.observe(strategy.Config.Name, nil)
-				} else if !errors.Is(err, provider.ErrNotReady) {
+				} else if !onlyNotReady(err) {
 					failures = append(failures, err)
 					k.observe(strategy.Config.Name, err)
 				}
@@ -193,7 +193,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 		}
 		plan, err := k.prepareAndSubmit(ctx, candidates)
 		if plan == nil {
-			if errors.Is(err, provider.ErrNotReady) {
+			if onlyNotReady(err) {
 				for _, strategy := range candidates {
 					k.observe(strategy.Config.Name, err)
 				}

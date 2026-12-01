@@ -288,3 +288,98 @@ func TestPreparedGroupRejectsInvalidRequestsAndReleasesLane(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchQueueRetriesAcrossMissedWindowsBeforeSigning(t *testing.T) {
+	for _, phase := range []string{"opening", "preparation", "build", "pricing"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				chain := newPracticalChain()
+				signing := &practicalSigner{Signer: practicalSigning(t, "1")}
+				manager := practicalManager(t, chain, signing, 0)
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				var windows, releases int
+				if phase == "pricing" {
+					chain.funding = func(ctx context.Context) error {
+						if windows == 1 {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						return nil
+					}
+				}
+				queue := NewBatchQueue(manager, 1, 1, func(context.Context) (BatchWindow[int, int], error) {
+					windows++
+					cutoff := time.Now().Add(time.Second)
+					if phase == "opening" && windows == 1 {
+						cutoff = time.Now()
+					}
+					return BatchWindow[int, int]{SubmitBy: cutoff, BatchBy: cutoff,
+						Prepare: func(ctx context.Context, value int) (int, error) {
+							if phase == "preparation" && windows == 1 {
+								<-ctx.Done()
+								return 0, ctx.Err()
+							}
+							return value, nil
+						},
+						Build: func(ctx context.Context, values []int) (Request, error) {
+							if phase == "build" && windows == 1 {
+								<-ctx.Done()
+							}
+							return Request{To: common.Address{1}, Data: []byte{byte(values[0])}}, nil
+						},
+						Release: func(value int) {
+							if value != 17 {
+								t.Errorf("released wrong member %d", value)
+							}
+							releases++
+						},
+					}, nil
+				})
+				go queue.Run(ctx)
+				results := make(chan batchReply[int], 1)
+				go func() { r, err := queue.Send(ctx, 17); results <- batchReply[int]{result: r, err: err} }()
+				// The missed-window paths use a timer and one retry before signing.
+				synctest.Wait()
+				time.Sleep(2 * time.Second)
+				tx := practicalAttempt(t, chain, 1)
+				chain.mine(tx, types.ReceiptStatusSuccessful, 0)
+				reply := <-results
+				wantRelease := 0
+				if phase == "build" || phase == "pricing" {
+					wantRelease = 1
+				}
+				if reply.err != nil || reply.result.Transaction.Hash != tx.Hash() || reply.result.Value != 17 || windows != 2 || releases != wantRelease || signing.calls.Load() != 1 {
+					t.Fatalf("lost or duplicated retry: windows=%d releases=%d signatures=%d reply=%+v", windows, releases, signing.calls.Load(), reply)
+				}
+			})
+		})
+	}
+}
+
+func TestStoppingQueueWhileWaitingForSignedOutcomeRetainsMember(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newPracticalChain()
+		m := practicalManager(t, chain, practicalSigning(t, "1"), 0)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		releases := 0
+		q := NewBatchQueue(m, 1, 1, func(context.Context) (BatchWindow[int, int], error) {
+			cutoff := time.Now().Add(time.Second)
+			return BatchWindow[int, int]{SubmitBy: cutoff, BatchBy: cutoff,
+				Prepare: func(_ context.Context, v int) (int, error) { return v, nil },
+				Build:   func(context.Context, []int) (Request, error) { return Request{To: common.Address{2}}, nil },
+				Release: func(int) { releases++ },
+			}, nil
+		})
+		go q.Run(ctx)
+		done := make(chan error, 1)
+		go func() { _, err := q.Send(t.Context(), 42); done <- err }()
+		first := practicalAttempt(t, chain, 1)
+		stop()
+		if err := <-done; !errors.Is(err, ErrStopped) || releases != 0 {
+			t.Fatalf("stopped queue released signed member: %d, %v", releases, err)
+		}
+		chain.mine(first, types.ReceiptStatusSuccessful, 0)
+	})
+}

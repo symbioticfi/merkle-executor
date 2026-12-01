@@ -7,7 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-errors/errors"
-	"github.com/symbioticfi/merkle-executor/sdk/provider"
+
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
 )
 
@@ -48,7 +48,7 @@ func (k *Keeper) submitGroup(ctx context.Context, sender transaction.ExecutionGr
 		next, err := k.Planner.PrepareExecution(prepare, remaining)
 		maps.Copy(report.Failures, next.Failures)
 		if err != nil {
-			if prepare.Err() == nil && !errors.Is(err, provider.ErrNotReady) {
+			if prepare.Err() == nil && !onlyNotReady(err) {
 				planningErr = err
 			}
 			break
