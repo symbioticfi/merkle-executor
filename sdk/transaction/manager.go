@@ -86,10 +86,12 @@ func (r Result) Reverted() bool {
 	return r.Receipt != nil && r.Receipt.Status == types.ReceiptStatusFailed
 }
 func (r Result) Uncertain() bool {
-	return !r.Included() && (r.Hash != (common.Hash{}) || len(r.Attempts) != 0)
+	return !r.Included() && !errors.Is(r.Err, ErrBundleExpired) && (r.Hash != (common.Hash{}) || len(r.Attempts) != 0)
 }
 
 var (
+	// ErrBundleExpired means the bundle windows closed with the nonce still unused.
+	ErrBundleExpired   = errors.New("transaction bundle expired without inclusion")
 	ErrBusy            = errors.New("transaction already active")
 	ErrNonceConsumed   = errors.New("transaction nonce consumed without this request's receipt")
 	ErrRequestObsolete = errors.New("transaction request is obsolete")
@@ -124,11 +126,18 @@ type pendingNonce struct {
 	lastReplacement  time.Time
 	lastBroadcast    time.Time
 	lastBundleBlock  uint64
+	maxBundleBlock   uint64
+	private          bool
 	retryBroadcast   bool
 	receiptCursor    int
 	observedAttempts int
 	prioritizedLast  bool
 	resolved         bool
+}
+
+func (p *pendingNonce) recordBundleBlock(block uint64) {
+	p.lastBundleBlock = block
+	p.maxBundleBlock = max(p.maxBundleBlock, block)
 }
 
 // Manager has one unbuffered transaction handoff; domain backlogs stay in the solver.
@@ -464,8 +473,9 @@ func (m *Manager) initial(ctx context.Context, w *work) {
 	}
 	private := standalone && w.strict && w.req.Bundle == (BundleTarget{}) &&
 		w.req.Deadline.IsZero() && w.req.Obsolete == nil && !w.req.ConfirmAtInclusion
+	m.pending.private = m.pending.private || private
 	err = m.broadcast(ctx, tx, req, "initial", private)
-	m.pending.lastBundleBlock = req.Bundle.BlockNumber
+	m.pending.recordBundleBlock(req.Bundle.BlockNumber)
 	if !definiteRejection(err) {
 		m.accept(tx)
 	}
@@ -641,6 +651,9 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 	receipts, stopReceipts := context.WithTimeout(ctx, 15*time.Second)
 	m.observe(receipts)
 	stopReceipts()
+	if m.expireStrictBundle(ctx) {
+		return
+	}
 	for _, w := range m.group {
 		if !w.strict && !w.finished && !time.Now().Before(w.req.Deadline) {
 			m.finish(w, context.DeadlineExceeded, nil)
@@ -742,7 +755,7 @@ func (m *Manager) step(ctx context.Context, replace bool) {
 		err = m.broadcast(ctx, latest, req, kind, false)
 	}
 	m.pending.lastBroadcast = time.Now()
-	m.pending.lastBundleBlock = req.Bundle.BlockNumber
+	m.pending.recordBundleBlock(req.Bundle.BlockNumber)
 	m.pending.retryBroadcast = err != nil
 	if !definiteRejection(err) {
 		m.accept(latest)
@@ -765,6 +778,11 @@ func (m *Manager) observe(ctx context.Context) bool {
 	if !m.pending.resolved {
 		return confirmed
 	}
+	m.advanceResolvedNonces()
+	return confirmed
+}
+
+func (m *Manager) advanceResolvedNonces() {
 	for m.pending != nil && m.pending.resolved {
 		m.pending = nil
 		if len(m.future) != 0 {
@@ -780,7 +798,6 @@ func (m *Manager) observe(ctx context.Context) bool {
 		m.floor = m.pending.accepted
 	}
 	m.mu.Unlock()
-	return confirmed
 }
 
 func (m *Manager) observeNonce(ctx context.Context, pending *pendingNonce) bool {
