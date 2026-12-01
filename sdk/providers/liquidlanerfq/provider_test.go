@@ -78,6 +78,9 @@ func (c *testChain) CallContract(ctx context.Context, m ethereum.CallMsg, n *big
 	if err != nil {
 		return nil, err
 	}
+	if c.fail == method.Name+" RPC" {
+		return nil, errors.New("RPC unavailable")
+	}
 	if c.fail == method.Name {
 		return []byte{1}, nil
 	}
@@ -152,6 +155,10 @@ func newHarness(t *testing.T) *harness {
 				w.WriteHeader(404)
 				return
 			}
+			if h.httpMode == "missing quotes" {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
 			if h.httpMode == "empty" {
 				_ = json.NewEncoder(w).Encode(map[string]any{"quotes": []any{}})
 				return
@@ -178,6 +185,14 @@ func newHarness(t *testing.T) *harness {
 			var raw json.RawMessage
 			_ = json.NewDecoder(r.Body).Decode(&raw)
 			h.requests = append(h.requests, append([]byte(nil), raw...))
+			if h.httpMode == "invalid acceptance" {
+				_ = json.NewEncoder(w).Encode(wire.RfqOrderResponse{OrderID: "?", OrderStatus: "open"})
+				return
+			}
+			if h.httpMode == "rejected" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if h.httpMode == "lost" {
 				w.WriteHeader(503)
 				return
@@ -283,7 +298,7 @@ func TestRequestMatchesIndependentCastVector(t *testing.T) {
 	}
 }
 func TestPrepareRejectsUntrustedQuoteAuthority(t *testing.T) {
-	for _, mode := range []string{"domain", "domain extra", "schema", "primary", "typed amount", "typed protocol", "typed recipient", "quote input", "quote output", "aggregate", "nonce", "deadline", "uuid", "used", "malformed getter", "empty", "404", "below minimum", "leading zeroes"} {
+	for _, mode := range []string{"domain", "domain extra", "schema", "primary", "typed amount", "typed protocol", "typed recipient", "quote input", "quote output", "wrong output recipient", "missing solver", "invalid filler", "missing quotes", "domain RPC", "nonce RPC", "nonce data", "aggregate", "nonce", "deadline", "uuid", "used", "malformed getter", "empty", "404", "below minimum", "leading zeroes"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			q := h.option["quote"].(map[string]any)
@@ -309,6 +324,20 @@ func TestPrepareRejectsUntrustedQuoteAuthority(t *testing.T) {
 				info["tokenIn"] = addr(99).Hex()
 			case "quote output":
 				info["outputs"] = []any{}
+			case "wrong output recipient":
+				info["outputs"].([]any)[0].(map[string]any)["recipient"] = addr(99).Hex()
+			case "missing solver":
+				delete(h.option, "solver")
+			case "invalid filler":
+				h.option["solver"].(map[string]any)["filler"] = "0x00"
+			case "missing quotes":
+				h.httpMode = mode
+			case "domain RPC":
+				h.c.fail = "eip712Domain RPC"
+			case "nonce RPC":
+				h.c.fail = "isUsedNonce RPC"
+			case "nonce data":
+				h.c.fail = "isUsedNonce"
 			case "aggregate":
 				q["aggregatedOutputs"].([]any)[0].(map[string]any)["amount"] = "901"
 			case "nonce":
@@ -530,11 +559,13 @@ func TestOrderReceiptDoesNotScanHistory(t *testing.T) {
 }
 
 func TestConfigRejectsUnsafePolicy(t *testing.T) {
-	for _, mode := range []string{"zero address", "equal tokens", "zero amount", "negative", "index", "duplicate index", "pages", "no reader"} {
+	for _, mode := range []string{"action", "zero address", "equal tokens", "zero amount", "negative", "index", "duplicate index", "pages", "no reader"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			c := h.cfg
 			switch mode {
+			case "action":
+				c.Action = ""
 			case "zero address":
 				c.Reactor = common.Address{}.Hex()
 			case "equal tokens":
@@ -565,23 +596,29 @@ func TestConfigRejectsUnsafePolicy(t *testing.T) {
 }
 
 func TestPublicationAcceptanceAndCompletePagination(t *testing.T) {
-	for _, mode := range []string{"malformed acceptance", "two complete pages", "matched second page"} {
+	for _, mode := range []string{"invalid acceptance", "rejected", "malformed acceptance", "two complete pages", "matched second page"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			out, s := h.authorized(t)
 			h.httpMode = mode
-			if mode != "malformed acceptance" {
+			if mode == "two complete pages" || mode == "matched second page" {
 				h.pages = []wire.RfqOrdersResponse{{Orders: []wire.RfqOrder{}, Cursor: json.RawMessage(`"oc_second"`)}, {Orders: []wire.RfqOrder{}, Cursor: json.RawMessage("null")}}
 				if mode == "matched second page" {
 					h.pages[1].Orders = []wire.RfqOrder{{Type: "Priority", OrderID: orderID, OrderStatus: "expired", QuoteID: quoteID, Swapper: s.Account.Hex(), Nonce: "007", Input: wire.RfqAmount{Token: addr(0x33).Hex(), Amount: "01000"}, Outputs: []wire.RfqOutput{{Token: addr(0x44).Hex(), Amount: "950", Recipient: s.Account.Hex()}}}}
 				}
 			}
 			p, err := out.Task.Advance(t.Context(), s)
+			if mode == "rejected" {
+				if err == nil || p.Done || h.posts != 1 || h.gets != 1 {
+					t.Fatal("rejected POST", p, err)
+				}
+				return
+			}
 			if err != nil || p.Done {
 				t.Fatal(p, err)
 			}
 			switch mode {
-			case "malformed acceptance":
+			case "invalid acceptance", "malformed acceptance":
 				if p.Outcome != "publication-uncertain" || h.posts != 1 {
 					t.Fatal("malformed acceptance lost pending identity", p)
 				}
@@ -598,7 +635,7 @@ func TestPublicationAcceptanceAndCompletePagination(t *testing.T) {
 	}
 }
 func TestEventReceiptCorruptionFailsClosed(t *testing.T) {
-	for _, mode := range []string{"receipt member", "receipt block", "receipt tx index", "receipt duplicate", "receipt topic", "event orphan", "receipt reorg"} {
+	for _, mode := range []string{"receipt member", "receipt block", "receipt tx index", "receipt duplicate", "receipt topic", "event orphan", "receipt RPC", "malformed Fill", "actual output below signed minimum", "different requested token", "receipt reorg"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHarness(t)
 			out, s := h.authorized(t)
@@ -619,6 +656,25 @@ func TestEventReceiptCorruptionFailsClosed(t *testing.T) {
 				l := *r.Logs[0]
 				l.Topics = []common.Hash{{}}
 				r.Logs[0] = &l
+			case "receipt RPC":
+				h.c.fail = "receipt"
+			case "malformed Fill":
+				r.Logs[0].Data = []byte{1}
+			case "actual output below signed minimum", "different requested token":
+				contract := reactor.NewLiquidLaneReactor()
+				event, err := contract.UnpackFillEvent(r.Logs[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "different requested token" {
+					event.Order.Request.Outputs[0].Token = addr(99)
+				} else {
+					event.Order.Outputs[0].Amount = big.NewInt(899)
+				}
+				r.Logs[0].Data, err = contract.GetABI().Events["Fill"].Inputs.NonIndexed().Pack(event.Order)
+				if err != nil {
+					t.Fatal(err)
+				}
 			case "event orphan":
 				r.Logs[0].BlockHash = common.HexToHash("0xbad")
 			case "receipt reorg":

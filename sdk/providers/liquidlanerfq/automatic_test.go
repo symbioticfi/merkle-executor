@@ -1,6 +1,7 @@
 package liquidlanerfq
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/big"
 	"net/http"
@@ -221,5 +222,89 @@ func TestQuoteDecimalBoundaries(t *testing.T) {
 		} else if err != nil || got.String() != tc.value {
 			t.Fatalf("decimal %q: %v, %v", tc.wire, got, err)
 		}
+	}
+}
+
+func TestAutomaticRejectsUnsafeRequestTemplatesBeforeHTTP(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"no tree", "tree"}, {"unrelated target", ""}, {"unrelated sign", ""}, {"unidentified Reactor", "unambiguous Reactor"},
+		{"mutable selector", "unconstrained"}, {"changed hash plan", "Request hash plan"}, {"mutable token identity", "unconstrained"},
+		{"invalid input", "noncanonical address"}, {"zero output", "zero recipe identity address"}, {"invalid protocol", "noncanonical address"},
+		{"different recipient", "authenticated account"}, {"same input and output", "tokens must differ"}, {"wrong output type", "canonical Request identity"},
+		{"unconstrained minimum", "minimum"}, {"missing economic result", "result"}, {"missing reader", "canonical header reads"},
+		{"missing chain", "chain ID"}, {"wide chain", "chain ID"}, {"negative chain", "chain ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := provider.Snapshot{ChainID: big.NewInt(1), Account: addr(0x22)}
+			r, tree := rfqRecipe(t, s, addr(0x33), addr(0x44), recipes.LessOrEqual)
+			leaf := &tree.Leaves[0]
+			values := map[uint]*big.Int{0: big.NewInt(1000)}
+			switch tc.name {
+			case "unrelated target":
+				leaf.Target = addr(0x88)
+			case "unrelated sign":
+				leaf.Data[4] ^= 1
+				leaf.Data[132] ^= 1
+			case "unidentified Reactor":
+				leaf.Data[4] ^= 1
+			case "mutable selector":
+				leaf.DataMask[3] = 255
+			case "changed hash plan":
+				leaf.Data[len(leaf.Data)-1] = 1
+			case "mutable token identity":
+				leaf.DataMask[164] = 255
+			case "invalid input":
+				leaf.Data[164] = 1
+			case "zero output":
+				clear(leaf.Data[388:420])
+			case "invalid protocol":
+				leaf.Data[324] = 1
+			case "different recipient":
+				leaf.Data[483] ^= 1
+			case "same input and output":
+				copy(leaf.Data[388:420], leaf.Data[164:196])
+			case "wrong output type":
+				leaf.Data[356] ^= 1
+			case "unconstrained minimum":
+				r.Steps[1][0] = recipes.Max
+			case "missing economic result":
+				clear(values)
+			case "missing chain":
+				s.ChainID = nil
+			case "wide chain":
+				s.ChainID = new(big.Int).Lsh(big.NewInt(1), 256)
+			case "negative chain":
+				s.ChainID = big.NewInt(-1)
+			}
+			old := leaf.Hash
+			var err error
+			leaf.Hash, err = recipes.HashLeaf(*leaf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.Root = leaf.Hash
+			r.Steps[3] = bytes.ReplaceAll(r.Steps[3], old[:], leaf.Hash[:])
+			if tc.name == "no tree" {
+				tree = nil
+			}
+			out, err := (&Automatic{}).PrepareRecipe(t.Context(), s, r, tree, values)
+			if tc.want == "" {
+				if err != nil || len(out) != 1 || out[0].Task != nil || len(out[0].Actions) != 0 {
+					t.Fatalf("unrelated recipe: %+v %v", out, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) || len(out) != 0 {
+				t.Fatalf("invalid recipe: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestAutomaticRequiresReaderAndFullHashPlan(t *testing.T) {
+	if _, err := NewAutomatic(provider.Deps{}); err == nil {
+		t.Fatal("accepted missing chain and receipt reader")
+	}
+	plan := hashPlan()
+	if sameHashPlan(plan[:len(plan)-1]) {
+		t.Fatal("accepted truncated plan")
 	}
 }

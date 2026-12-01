@@ -54,6 +54,9 @@ func (p *Automatic) derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tre
 		if !matched {
 			continue
 		}
+		if s.ChainID == nil || s.ChainID.Sign() <= 0 || s.ChainID.BitLen() > 256 {
+			return nil, errors.New("RFQ signing domain requires a positive uint256 chain ID")
+		}
 		candidates := map[common.Address]bool{}
 		for _, slot := range inspection.Slots {
 			if slot.Operation == recipes.Approve && protocolio.Domain("Reactor", "1", s.ChainID, slot.Spender) == sign.Domain {

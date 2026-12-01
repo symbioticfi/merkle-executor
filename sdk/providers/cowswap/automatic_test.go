@@ -283,3 +283,121 @@ func TestAutomaticExpiryUsesCommittedClock(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticMatchesOnlyOneCommittedOrder(t *testing.T) {
+	for _, tc := range []struct{ name, wantErr string }{
+		{"missing tree", "tree"}, {"non-sign action", ""}, {"other sign format", ""},
+		{"mutable selector", "unconstrained"}, {"unknown chain", "unsupported CoW chain"},
+		{"two orders", "multiple CoW"}, {"wrong domain", "incompatible sign"},
+		{"unpinned sell token", "unconstrained"}, {"same tokens", "tokens must differ"},
+		{"missing budget equality", "equality"}, {"unresolved expiry clock", "expiry clock"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r, tree := boundedCow(t)
+			s := negativeSnapshot()
+			s.Account = f.Account
+			leaf := &tree.Leaves[0]
+			switch tc.name {
+			case "non-sign action":
+				leaf.Target = f.Reads
+			case "other sign format":
+				leaf.Data[4] ^= 1
+				leaf.Data[132] ^= 1
+			case "mutable selector":
+				leaf.DataMask[0] = 255
+			case "unknown chain":
+				s.ChainID = big.NewInt(5)
+			case "two orders":
+				r.Steps = append(r.Steps, bytes.Clone(r.Steps[14]))
+			case "wrong domain":
+				leaf.Data[4] ^= 1
+			case "unpinned sell token":
+				leaf.DataMask[164] = 255
+			case "same tokens":
+				copy(leaf.Data[196:228], leaf.Data[164:196])
+			case "missing budget equality":
+				r.Steps[2][0] = recipes.LessOrEqual
+			case "unresolved expiry clock":
+				// Replace the clock read in deadline - clock with an unanchored Input.
+				r.Steps[11][37] = recipes.Input
+			}
+			rehashBoundedOrder(t, r, tree)
+			if tc.name == "missing tree" {
+				tree = nil
+			}
+			out, err := (&Automatic{}).PrepareRecipe(t.Context(), s, r, tree, nil)
+			if tc.wantErr == "" {
+				if err != nil || len(out) != 1 || out[0].Task != nil || len(out[0].Actions) != 0 {
+					t.Fatalf("unrelated recipe: %+v %v", out, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) || len(out) != 0 {
+				t.Fatalf("invalid recipe: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestAutomaticPreparationStopsOnUnavailableInputsOrQuote(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"missing budget", "result"}, {"missing clock", "result"}, {"no reader", "chain reader"},
+		{"quote refused", "HTTP"}, {"pinned minimum bits", "pinned permission bits"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r, tree := boundedCow(t)
+			s := negativeSnapshot()
+			s.Account = f.Account
+			values := map[uint]*big.Int{0: big.NewInt(1000), 1: big.NewInt(1000), 4: big.NewInt(2), 5: big.NewInt(2000), 6: big.NewInt(20), 7: big.NewInt(1980), 9: big.NewInt(1000)}
+			var saved prepared
+			posts := 0
+			deps := provider.Deps{Chain: &boundedCowReader{settlement: f.Settlement}, HTTP: boundedHTTP(t, &posts, &saved, new(common.Hash))}
+			switch tc.name {
+			case "missing budget":
+				delete(values, 1)
+			case "missing clock":
+				delete(values, 9)
+			case "no reader":
+				deps.Chain = nil
+			case "quote refused":
+				deps.HTTP = &http.Client{Transport: cowFixtureTransport(func(r *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return w.Result(), nil
+				})}
+			case "pinned minimum bits":
+				tree.Leaves[0].DataMask[132+32*6-1] = 0
+				rehashBoundedOrder(t, r, tree)
+			}
+			out, err := (&Automatic{deps: deps}).PrepareRecipe(t.Context(), s, r, tree, values)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(out) != 0 || posts != 0 {
+				t.Fatalf("unexpected preparation: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestExpiryRequiresDifferenceFromSignedDeadline(t *testing.T) {
+	for _, mode := range []string{"sum", "different deadline", "unbound deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			f, r, tree := boundedCow(t)
+			s := negativeSnapshot()
+			s.Account = f.Account
+			order, err := (&Automatic{}).derive(s, r, tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sign := order.trade.Template
+			switch mode {
+			case "sum":
+				r.Steps[11][0] = recipes.Add
+			case "different deadline":
+				r.Steps[11][32] = 1
+			case "unbound deadline":
+				sign.Action.Bindings = sign.Action.Bindings[:2]
+			}
+			bounds, err := boundedExpiry(r, sign)
+			if err != nil || len(bounds) != 0 {
+				t.Fatalf("unrelated comparison interpreted as expiry bound: %+v %v", bounds, err)
+			}
+		})
+	}
+}
