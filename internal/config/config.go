@@ -54,7 +54,6 @@ const (
 	DefaultRecipeCacheBytes        int64  = 16 << 20
 	DefaultPollInterval                   = 15 * time.Second
 	DefaultOperationTimeout               = 30 * time.Second
-	DefaultHTTPTimeout                    = 15 * time.Second
 	DefaultStrategyInterval               = time.Minute
 	DefaultConfirmations           uint64 = 2
 	DefaultTransactionPollInterval        = 2 * time.Second

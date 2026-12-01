@@ -119,11 +119,14 @@ func (r discoveryBatch) BatchRead(ctx context.Context, qs []protocolio.ReadReque
 	return results, nil
 }
 func TestStartupAccountsAreAtomicDeduplicatedAndCanonicallyClosed(t *testing.T) {
-	for _, mode := range []string{"valid", "chunked", "zero executor", "null head", "negative head", "overflow head", "member", "malformed", "zero account", "zero caller", "different callers", "malformed caller", "caller member", "reorg", "wrong closing height", "closing error", "transport", "shape", "canceled"} {
+	for _, mode := range []string{"valid", "chunked", "empty list", "zero executor", "null head", "negative head", "overflow head", "member", "malformed", "zero account", "zero caller", "different callers", "malformed caller", "caller member", "reorg", "wrong closing height", "closing error", "transport", "shape", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			r := &discoveryReader{t: t, head: &types.Header{Number: big.NewInt(12)}, mode: mode}
 			targets := []common.Address{common.HexToAddress("0x01"), common.HexToAddress("0x02"), common.HexToAddress("0x01")}
 			want := 2
+			if mode == "empty list" {
+				targets = nil
+			}
 			if mode == "zero executor" {
 				targets[1] = common.Address{}
 			}

@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/go-errors/errors"
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/symbioticfi/merkle-executor/internal/config"
 	erc20 "github.com/symbioticfi/merkle-executor/sdk/bindings/erc20"
@@ -283,7 +284,7 @@ func serviceKeeper(t *testing.T, ctx context.Context, path string, client *http.
 		t.Fatal(err)
 	}
 	t.Cleanup(env.close)
-	k, manager, err := newKeeper(env)
+	k, manager, err := newKeeper(env, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +304,8 @@ func TestKeeperConstructionLeavesTransactionStartupToHost(t *testing.T) {
 			t.Setenv(cfg.Signer.KeyEnv, strings.Repeat("0", 63)+"1")
 			env := &environment{cfg: &cfg, client: new(chain.Client), planner: &keeper.Planner{ChainID: big.NewInt(1), Caller: common.HexToAddress("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf")}, log: logr.Discard()}
 			// The client has no connection: construction cannot perform RPC or start workers.
-			k, manager, err := newKeeper(env)
+			reg := prometheus.NewRegistry()
+			k, manager, err := newKeeper(env, reg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -312,6 +314,15 @@ func TestKeeperConstructionLeavesTransactionStartupToHost(t *testing.T) {
 			}
 			if manager != nil && (manager.Available() || k.Sender.Busy()) {
 				t.Fatal("keeper construction started or admitted transaction work")
+			}
+			if mode == "send" {
+				if _, _, err := newKeeper(env, reg); err == nil || !strings.Contains(err.Error(), "register transaction metrics") {
+					t.Fatalf("duplicate sender metrics: %v", err)
+				}
+				env.planner.ChainID = nil
+				if _, _, err := newKeeper(env, reg); err == nil || !strings.Contains(err.Error(), "configure transaction manager") {
+					t.Fatalf("invalid sender chain: %v", err)
+				}
 			}
 		})
 	}

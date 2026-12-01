@@ -1,7 +1,6 @@
 package config
 
 import (
-	"math"
 	"strconv"
 	"strings"
 
@@ -44,8 +43,12 @@ func (c *TxManager) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func (c TxManager) validate(required bool) error {
-	if c.MaxFeeGwei < 0 || required && c.MaxFeeGwei == 0 || math.IsNaN(c.MaxFeeGwei) || math.IsInf(c.MaxFeeGwei, 0) {
-		return errors.New("txManager.maxFeeGwei must be finite and positive")
+	if required && c.MaxFeeGwei == 0 {
+		return errors.New("txManager.maxFeeGwei must be positive in send mode")
+	}
+	_, err := c.SenderConfig().FeeLimitWei()
+	if err != nil {
+		return errors.Errorf("txManager.maxFeeGwei: %w", err)
 	}
 	return nil
 }

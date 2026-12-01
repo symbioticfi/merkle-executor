@@ -132,6 +132,7 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 	simulationBlock := `"0xc"`
 	latestReads := 0
 	var mu sync.Mutex
+	var failNonce atomic.Bool
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -158,6 +159,10 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 			var value any
 			switch q.Method {
 			case "eth_getTransactionCount":
+				if failNonce.Load() {
+					responses[i] = map[string]any{"jsonrpc": "2.0", "id": q.ID, "error": map[string]any{"code": -32001, "message": "unavailable"}}
+					continue
+				}
 				value = "0x0"
 			case "eth_chainId":
 				value = "0x1"
@@ -288,12 +293,12 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 		simulationBlock = `"0xc"`
 		mu.Unlock()
 		certificate := servicePermissionCertificate(t, tree, target, account)
-		hostMerklLifecycle(t, rpc.URL, endpoint, certificate, target, claim)
+		hostMerklLifecycle(t, rpc.URL, endpoint, certificate, target, claim, &failNonce)
 	})
 }
 
 // Exercise host startup, the authenticated plan and shutdown against the same RPC fixture.
-func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certificate []byte, target common.Address, claim []byte) {
+func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certificate []byte, target common.Address, claim []byte, failNonce *atomic.Bool) {
 	t.Helper()
 	curator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(certificate)
@@ -386,6 +391,13 @@ func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certifica
 	if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), "observability listener failed") {
 		t.Fatalf("send startup with occupied listener: %v", err)
 	}
+	t.Run("nonce unavailable", func(t *testing.T) {
+		failNonce.Store(true)
+		defer failNonce.Store(false)
+		if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), "initialize transaction manager") {
+			t.Fatalf("failed nonce initialization: %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		mutate func(*testing.T, *config.Config)
@@ -397,6 +409,7 @@ func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certifica
 			cfg.Chain.BundleAuthKeyEnv = "MERKLE_TEST_MISSING_RELAY_AUTH"
 			t.Setenv(cfg.Chain.BundleAuthKeyEnv, "")
 		}, "bundle authentication key"},
+		{"invalid relay URL", func(_ *testing.T, cfg *config.Config) { cfg.Chain.BundleRelayURLs = []string{"bad-relay"} }, "invalid bundle relay URL"},
 		{"disabled mainnet routes", func(_ *testing.T, cfg *config.Config) { cfg.Chain.BundleRelayURLs = []string{} }, "mainnet sending requires a bundle route"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
