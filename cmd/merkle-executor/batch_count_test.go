@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"net/http"
@@ -10,8 +11,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -98,6 +101,8 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 			values = []any{recipeHash}
 		case "recipeBlock":
 			values = []any{big.NewInt(11)}
+		case "adapter":
+			values = []any{target}
 		case "root":
 			values = []any{leaf.Hash}
 		case "hasRole":
@@ -150,6 +155,8 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 		for i, q := range reqs {
 			var value any
 			switch q.Method {
+			case "eth_getTransactionCount":
+				value = "0x0"
 			case "eth_chainId":
 				value = "0x1"
 			case "eth_getBlockByNumber":
@@ -213,7 +220,7 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, _ := json.Marshal(map[string]any{"root": leaf.Hash.Hex(), "leaves": []any{map[string]any{"hash": leaf.Hash.Hex(), "target": dist.Hex(), "value": "zero", "data": hexutil.Encode(claim), "dataMask": hexutil.Encode(leaf.DataMask), "proof": []string{}}}})
+	tree, _ := json.Marshal(map[string]any{"chainId": 1, "root": leaf.Hash.Hex(), "leaves": []any{map[string]any{"hash": leaf.Hash.Hex(), "target": dist.Hex(), "value": "zero", "data": hexutil.Encode(claim), "dataMask": hexutil.Encode(leaf.DataMask), "proof": []string{}}}})
 	path := filepath.Join(t.TempDir(), "tree.json")
 	if err := os.WriteFile(path, tree, 0600); err != nil {
 		t.Fatal(err)
@@ -271,5 +278,87 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 				})
 			}
 		})
+	}
+	t.Run("host lifecycle", func(t *testing.T) {
+		mu.Lock()
+		advanceOnValidation = false
+		currentHead = 12
+		simulationBlock = `"0xc"`
+		mu.Unlock()
+		certificate := servicePermissionCertificate(t, tree, target, account)
+		hostMerklLifecycle(t, rpc.URL, endpoint, certificate, target, claim)
+	})
+}
+
+// Exercise host startup, the authenticated plan and shutdown against the same RPC fixture.
+func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certificate []byte, target common.Address, claim []byte) {
+	t.Helper()
+	curator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(certificate)
+	}))
+	defer curator.Close()
+	client := &http.Client{Transport: serviceRewriteTransport{host: "api.merkl.xyz", target: rewards}}
+	cfg := testCLIConfig("")
+	cfg.Chain.ChainID, cfg.Chain.RPCURL = 1, rpcURL
+	cfg.Curator.URL, cfg.Signer.Address = curator.URL, ""
+	cfg.Strategies = []string{target.Hex()}
+	path := writeCLIConfig(t, t.TempDir(), cfg)
+	var output bytes.Buffer
+	if err := planBotWithHTTP(t.Context(), path, &output, client); err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		To   common.Address
+		Plan keeper.ExecutionPlan
+	}
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil || decoded.To != target || len(decoded.Plan.Members) != 1 {
+		t.Fatalf("host plan target or membership: %s (%v)", output.String(), err)
+	}
+	actions := decoded.Plan.Members[0].Plan.Outputs
+	found := false
+	for _, outputs := range actions {
+		for _, out := range outputs {
+			found = found || bytes.Equal(out.Actions["0:0"], claim)
+		}
+	}
+	if !found {
+		t.Fatal("host plan lost the authenticated Merkl claim")
+	}
+
+	// Cancel while fetching permissions. The simulate loop must stop before any submission.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	visited := make(chan struct{})
+	var once sync.Once
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		once.Do(func() { close(visited); cancel() })
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unavailable.Close()
+	cfg.Curator.URL, cfg.Observability.Addr = unavailable.URL, "127.0.0.1:0"
+	path = writeCLIConfig(t, t.TempDir(), cfg)
+	if err := runBot(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-visited:
+	default:
+		t.Fatal("simulate stopped before fetching the active permissions")
+	}
+
+	// A send-mode startup initializes the local nonce, then must drain cleanly
+	// if the metrics listener cannot bind. No transaction can reach a relay.
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = "send"
+	cfg.Signer.Address = crypto.PubkeyToAddress(key.PublicKey).Hex()
+	t.Setenv(cfg.Signer.KeyEnv, hex.EncodeToString(crypto.FromECDSA(key)))
+	cfg.Chain.BundleRelayURLs = []string{rpcURL}
+	cfg.Observability.Addr = strings.TrimPrefix(curator.URL, "http://")
+	path = writeCLIConfig(t, t.TempDir(), cfg)
+	if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), "observability listener failed") {
+		t.Fatalf("send startup with occupied listener: %v", err)
 	}
 }

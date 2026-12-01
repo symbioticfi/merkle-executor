@@ -229,3 +229,28 @@ func TestAmbiguousPostReconcilesAcrossTicksAndRequiresConfirmedFill(t *testing.T
 		t.Fatal("invalidation sentinel marked fulfilled")
 	}
 }
+
+func TestEncodeOrderFieldBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*wire.CowOrder)
+	}{
+		{"sell token", func(o *wire.CowOrder) { o.SellToken = "" }},
+		{"buy token", func(o *wire.CowOrder) { o.BuyToken = "" }},
+		{"receiver", func(o *wire.CowOrder) { o.Receiver = "" }},
+		{"sell amount", func(o *wire.CowOrder) { o.SellAmount = "-1" }},
+		{"buy amount", func(o *wire.CowOrder) { o.BuyAmount = "-1" }},
+		{"fee", func(o *wire.CowOrder) { o.FeeAmount = "-1" }},
+		{"app data", func(o *wire.CowOrder) { o.AppData = "0x1234" }},
+		{"negative expiry", func(o *wire.CowOrder) { o.ValidTo = -1 }},
+		{"overflowing expiry", func(o *wire.CowOrder) { o.ValidTo = 1 << 32 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			order := sampleOrder()
+			tc.change(&order)
+			if encoded, err := EncodeOrder(order); err == nil || encoded != nil {
+				t.Fatalf("invalid order produced %x (%v)", encoded, err)
+			}
+		})
+	}
+}

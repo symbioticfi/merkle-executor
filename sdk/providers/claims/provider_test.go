@@ -184,8 +184,15 @@ func TestSelectsReadyNoonIDsAsIndependentStatelessOutputs(t *testing.T) {
 	s, r, tree := fixture(t, "claimWithdrawal", big.NewInt(0))
 	originalRecipe := bytes.Clone(r.Steps[0])
 	originalPermission := bytes.Clone(tree.Leaves[0].Data)
-	p := &Provider{&chain{t: t, ready: true}}
-	out, err := p.PrepareRecipe(context.Background(), s, r, tree, nil)
+	p, err := NewAutomatic(provider.Deps{Chain: &chain{t: t, ready: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := p.RecipeRequirements(s, r, tree)
+	if err != nil || len(req.Actions) != 1 || req.Actions[0] != "0:0" || len(req.Inputs) != 0 {
+		t.Fatalf("native claim ownership: %+v, %v", req, err)
+	}
+	out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,6 +411,58 @@ func TestMalformedReadsAndPreflightTransportFailuresAreErrors(t *testing.T) {
 			out, err := (&Provider{state}).PrepareRecipe(t.Context(), s, r, tree, nil)
 			if err == nil || errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
 				t.Fatalf("invalid claim evidence became idle or usable: %+v %v", out, err)
+			}
+		})
+	}
+}
+
+func TestStandaloneIssuerClaimsFollowAccountEntitlement(t *testing.T) {
+	account := common.HexToAddress("0xa1")
+	for _, tc := range []struct {
+		method string
+		args   []any
+	}{
+		{"claimWithdrawRequest", nil},
+		{"claimInstantWithdrawRequest", nil},
+		{"claimDepositEscrow", []any{account, account}},
+		{"claimRedeemEscrow", []any{account}},
+		{"claimCancelDepositRequest", []any{big.NewInt(3), account, account}},
+		{"claimCancelRedeemRequest", []any{big.NewInt(3), account, account}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			s, r, tree := fixture(t, tc.method, tc.args...)
+			backend := &chain{t: t, ready: true}
+			p, err := NewAutomatic(provider.Deps{Chain: backend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
+			if err != nil || len(out) != 1 || out[0].Task != nil || !bytes.Equal(out[0].Actions["0:0"], tree.Leaves[0].Data) {
+				t.Fatalf("claim changed the authorized call: %+v, %v", out, err)
+			}
+			backend.ready = false
+			out, err = p.PrepareRecipe(t.Context(), s, r, tree, nil)
+			if !errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
+				t.Fatalf("claim without entitlement: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
+func TestEscrowRecipientMustBeTheAccount(t *testing.T) {
+	foreign := common.HexToAddress("0x1234")
+	for _, tc := range []struct {
+		method string
+		args   []any
+	}{
+		{"claimDepositEscrow", []any{foreign, foreign}},
+		{"claimRedeemEscrow", []any{foreign}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			s, r, tree := fixture(t, tc.method, tc.args...)
+			out, err := (&Provider{&chain{t: t, ready: true}}).PrepareRecipe(t.Context(), s, r, tree, nil)
+			if err == nil || !strings.Contains(err.Error(), "recipient") || len(out) != 0 {
+				t.Fatalf("foreign recipient returned outputs %v, error %v", out, err)
 			}
 		})
 	}

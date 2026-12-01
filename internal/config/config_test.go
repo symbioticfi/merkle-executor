@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -310,5 +311,40 @@ func TestValidateStoresCanonicalAddresses(t *testing.T) {
 	cfg.Strategies = []string{"invalid"}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("invalid executor accepted")
+	}
+}
+
+func TestLoadEndpointAndSenderBoundaries(t *testing.T) {
+	t.Setenv("MERKLE_TEST_RELAY", "https://relay.invalid")
+	const endpoint = "  bundleRelayUrls: [\"${MERKLE_TEST_RELAY}\"]\n"
+	text := strings.Replace(validConfig, "signer:", endpoint+"signer:", 1)
+	cfg, err := Load(writeConfig(t, text))
+	if err != nil || !slices.Equal(cfg.Chain.BundleRelayURLs, []string{"https://relay.invalid"}) {
+		t.Fatalf("relay expansion: %v, %v", cfg, err)
+	}
+	t.Setenv("MERKLE_TEST_RELAY", "")
+	if _, err := Load(writeConfig(t, text)); err == nil || !strings.Contains(err.Error(), "chain.bundleRelayUrls") {
+		t.Fatalf("missing relay variable: %v", err)
+	}
+	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		field  string
+	}{
+		{"unknown mode", func(c *Config) { c.Mode = "commit" }, "mode"},
+		{"zero chain", func(c *Config) { c.Chain.ChainID = 0 }, "chainId"},
+		{"non-HTTP endpoint", func(c *Config) { c.Chain.RPCURL = "file:///tmp/rpc" }, "HTTP(S)"},
+		{"send without credential name", func(c *Config) { c.Mode, c.Signer.KeyEnv = "send", "" }, "keyEnv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := *cfg
+			tc.change(&input)
+			if err := input.Validate(); err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("validation: %v", err)
+			}
+		})
 	}
 }

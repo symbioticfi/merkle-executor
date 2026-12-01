@@ -155,7 +155,10 @@ func TestAutomaticPreparesOriginalBoundedCowRecipe(t *testing.T) {
 			posts := 0
 			var saved prepared
 			deps := provider.Deps{Chain: chain, HTTP: boundedHTTP(t, &posts, &saved, tc.pinned)}
-			p := &Automatic{deps: deps}
+			p, err := NewAutomatic(deps)
+			if err != nil {
+				t.Fatal(err)
+			}
 			req, err := p.RecipeRequirements(s, r, tree)
 			if err != nil {
 				t.Fatal(err)
@@ -192,7 +195,7 @@ func TestAutomaticPreparesOriginalBoundedCowRecipe(t *testing.T) {
 			if _, err = out[0].Task.Advance(t.Context(), s); err == nil || posts != 0 {
 				t.Fatal("order posted before confirmed Sign")
 			}
-			cfg, err := p.derive(s, r, tree)
+			cfg, err := p.(*Automatic).derive(s, r, tree)
 			if err != nil {
 				t.Fatal(err)
 			}

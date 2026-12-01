@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -65,6 +66,8 @@ func TestExactFrontendClaimPermission(t *testing.T) {
 }
 
 type chainFixture struct {
+	malformed                              []byte
+	batchFailure                           []byte
 	t                                      *testing.T
 	account, factory                       common.Address
 	count                                  uint64
@@ -80,6 +83,9 @@ func (c *chainFixture) CallContract(_ context.Context, m ethereum.CallMsg, b *bi
 	c.calls++
 	if b == nil || b.Int64() != 12 {
 		c.t.Fatal("unpinned read")
+	}
+	if len(c.malformed) != 0 && bytes.HasPrefix(m.Data, c.malformed) {
+		return []byte{1}, nil
 	}
 	if *m.To == c.factory {
 		c.factoryReads++
@@ -126,6 +132,9 @@ func (c *chainFixture) BatchRead(ctx context.Context, req []protocolio.ReadReque
 	c.groups = append(c.groups, len(req))
 	out := make([]protocolio.ReadResult, len(req))
 	for i, r := range req {
+		if len(c.batchFailure) != 0 && bytes.HasPrefix(r.Call.Data, c.batchFailure) {
+			return nil, context.DeadlineExceeded
+		}
 		out[i].Data, out[i].Err = c.CallContract(ctx, r.Call, r.Block)
 	}
 	return out, nil
@@ -143,7 +152,14 @@ func TestClaimsAllOwnedReadyRequestsAndSkipsPending(t *testing.T) {
 					chain.ready[a] = i%4 == 0
 				}
 			}
-			p := &Provider{chain: chain}
+			p, err := NewAutomatic(provider.Deps{Chain: chain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := p.RecipeRequirements(s, r, tree)
+			if err != nil || len(req.Actions) != 1 || req.Actions[0] != cfg.Key || len(req.Inputs) != 0 {
+				t.Fatalf("standalone claim ownership: %+v, %v", req, err)
+			}
 			out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 			if count == 0 {
 				if err == nil {
@@ -206,5 +222,45 @@ func TestFactoryHintRechecksBoundaryAndAllMutableRequests(t *testing.T) {
 	balanceReads = chain.balanceReads
 	if out, err = p.PrepareRecipe(t.Context(), s, recipe, tree, nil); err != nil || len(out) != 1 || chain.balanceReads-balanceReads != 1 {
 		t.Fatal("replaced factory inventory retained stale lower bound", out, err)
+	}
+}
+
+func TestIncompleteDiscoveryDoesNotEmitAClaim(t *testing.T) {
+	s, recipe, tree := fixture(t)
+	cfg, _, err := derive(s, recipe, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factoryABI := factory.NewThreeFRequestsFactory().GetABI()
+	requestABI := request.NewThreeFRequest().GetABI()
+	for _, tc := range []struct {
+		name                    string
+		malformed, batchFailure []byte
+	}{
+		{"factory membership", factoryABI.Methods["isRequest"].ID, nil},
+		{"balance reply", requestABI.Methods["balancesOf"].ID, nil},
+		{"readiness reply", requestABI.Methods["canWithdraw"].ID, nil},
+		{"balance transport", nil, requestABI.Methods["balancesOf"].ID},
+		{"readiness transport", nil, requestABI.Methods["canWithdraw"].ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			address := requestAt(cfg.Factory, 0)
+			backend := &chainFixture{t: t, account: s.Account, factory: cfg.Factory, count: 1,
+				owned: map[common.Address]bool{address: true}, ready: map[common.Address]bool{address: true},
+				malformed: tc.malformed, batchFailure: tc.batchFailure}
+			p, err := NewAutomatic(provider.Deps{Chain: backend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := p.PrepareRecipe(t.Context(), s, recipe, tree, nil)
+			if err == nil || errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
+				t.Fatalf("incomplete discovery yielded %v (%v)", out, err)
+			}
+			backend.malformed, backend.batchFailure = nil, nil
+			out, err = p.PrepareRecipe(t.Context(), s, recipe, tree, nil)
+			if err != nil || len(out) != 1 || common.BytesToAddress(out[0].Actions[cfg.Key][cfg.Offset:cfg.Offset+32]) != address {
+				t.Fatalf("retry failed to recover owned request: %+v (%v)", out, err)
+			}
+		})
 	}
 }

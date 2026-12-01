@@ -183,7 +183,10 @@ func TestAutomaticSelectsQuoteMatchingExactRecipe(t *testing.T) {
 				r.URL.Scheme, r.URL.Host = endpoint.Scheme, endpoint.Host
 				return h.server.Client().Transport.RoundTrip(r)
 			})}
-			p := &Automatic{deps: provider.Deps{Chain: h.c, HTTP: client}}
+			p, err := NewAutomatic(provider.Deps{Chain: h.c, HTTP: client})
+			if err != nil {
+				t.Fatal(err)
+			}
 			r, tree := rfqRecipe(t, h.s, addr(0x33), addr(0x44), recipes.Equal)
 			out, err := p.PrepareRecipe(t.Context(), h.s, r, tree, map[uint]*big.Int{0: big.NewInt(1000)})
 			if mode == "malformed quote" || mode == "only mismatched quotes" {
@@ -200,5 +203,23 @@ func TestAutomaticSelectsQuoteMatchingExactRecipe(t *testing.T) {
 				t.Fatal(saved.QuoteID, out[0].Inputs, err)
 			}
 		})
+	}
+}
+
+func TestQuoteDecimalBoundaries(t *testing.T) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 256)
+	maximum := new(big.Int).Sub(limit, big.NewInt(1)).String()
+	for _, tc := range []struct{ wire, value string }{
+		{"000", "0"}, {"000" + maximum, maximum}, {limit.String(), ""},
+		{strings.Repeat("9", 79), ""}, {"+1", ""}, {"0x10", ""}, {"", ""},
+	} {
+		got, err := decimal(tc.wire)
+		if tc.value == "" {
+			if err == nil || got != nil {
+				t.Fatalf("invalid decimal %q yielded %v", tc.wire, got)
+			}
+		} else if err != nil || got.String() != tc.value {
+			t.Fatalf("decimal %q: %v, %v", tc.wire, got, err)
+		}
 	}
 }
