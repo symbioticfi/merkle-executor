@@ -97,17 +97,17 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 		return nil, err
 	}
 	var found *borrow
-	var allowed map[uint]bool
+	var allowed capacityNodes
 	for _, action := range actions {
 		if !bytes.HasPrefix(action.Leaf.Data, borrowSelector) {
 			continue
 		}
 		// Verify exactly this borrow's Min dependencies once. Nodes from other
 		// actions must not authorize additional consumers of the capacity input.
-		nodes := map[uint]bool{}
+		var nodes capacityNodes
 		candidate := false
 		for _, binding := range action.Bindings {
-			has, e := capacityChain(r, binding.Value, nodes)
+			has, e := capacityChain(r, binding.Value, &nodes)
 			if e != nil {
 				return nil, e
 			}
@@ -139,7 +139,7 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 		}
 		for _, v := range operands {
 			if v.Source == recipes.Input && v.Value.Sign() == 0 {
-				if step[0] != recipes.Min || !allowed[uint(i)] {
+				if step[0] != recipes.Min || allowed.get(uint(i)) != usesCapacity {
 					return nil, errors.New("Aave capacity input must only feed its borrow Min chain")
 				}
 				uses++
@@ -164,7 +164,40 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 	return found, nil
 }
 
-func capacityChain(r recipes.Recipe, v recipes.Value, nodes map[uint]bool) (bool, error) {
+type membership uint8
+
+const (
+	unvisited membership = iota
+	independent
+	usesCapacity
+)
+
+// Short recipes use one stack-resident byte per step. Sparse references to
+// larger step indices only allocate entries for Min nodes actually reached.
+type capacityNodes struct {
+	first [64]membership
+	rest  map[uint]membership
+}
+
+func (n *capacityNodes) get(index uint) membership {
+	if index < uint(len(n.first)) {
+		return n.first[index]
+	}
+	return n.rest[index]
+}
+
+func (n *capacityNodes) set(index uint, value membership) {
+	if index < uint(len(n.first)) {
+		n.first[index] = value
+		return
+	}
+	if n.rest == nil {
+		n.rest = make(map[uint]membership)
+	}
+	n.rest[index] = value
+}
+
+func capacityChain(r recipes.Recipe, v recipes.Value, nodes *capacityNodes) (bool, error) {
 	switch v.Source {
 	case recipes.Input:
 		return v.Value.Sign() == 0, nil
@@ -181,9 +214,9 @@ func capacityChain(r recipes.Recipe, v recipes.Value, nodes map[uint]bool) (bool
 // ManagedActions authenticates the recipe before this walk. Only Min is a valid
 // link in the cap chain. Its two uint256 operands are static ABI words; the
 // executor reads the source at byte 4 and the uint216 operand from bytes 5..31.
-func minUsesCapacity(r recipes.Recipe, index uint, nodes map[uint]bool) (bool, error) {
-	if has, visited := nodes[index]; visited {
-		return has, nil
+func minUsesCapacity(r recipes.Recipe, index uint, nodes *capacityNodes) (bool, error) {
+	if known := nodes.get(index); known != unvisited {
+		return known == usesCapacity, nil
 	}
 	step := r.Steps[index]
 	if len(step) == 0 {
@@ -213,7 +246,11 @@ func minUsesCapacity(r recipes.Recipe, index uint, nodes map[uint]bool) (bool, e
 			has = has || depends
 		}
 	}
-	nodes[index] = has
+	value := independent
+	if has {
+		value = usesCapacity
+	}
+	nodes.set(index, value)
 	return has, nil
 }
 

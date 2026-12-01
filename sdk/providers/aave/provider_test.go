@@ -272,16 +272,16 @@ func TestCapacityChainPackedOperands(t *testing.T) {
 	step := instruction(t, recipes.Min, binaryArgs, value(recipes.Input, 0), value(recipes.Input, 1))
 	step[1], step[33] = 0xaa, 0xff
 	r := recipes.Recipe{Steps: [][]byte{append(step, 0xee), instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 0), value(recipes.Literal, 5))}}
-	nodes := map[uint]bool{}
+	nodes := &capacityNodes{}
 	got, err := capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, nodes)
-	if !got || err != nil || !nodes[0] || !nodes[1] {
+	if !got || err != nil || nodes.get(0) != usesCapacity || nodes.get(1) != usesCapacity {
 		t.Fatalf("shared membership %v, %v: %v", got, err, nodes)
 	}
 	if again, err := capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, nodes); !again || err != nil {
 		t.Fatalf("cached capacity dependency: %v %v", again, err)
 	}
 	r.Steps[0][6] = 1
-	got, err = capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, map[uint]bool{})
+	got, err = capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(1)}, &capacityNodes{})
 	if got || err != nil {
 		t.Fatalf("full-width nonzero Input matched: %v, %v", got, err)
 	}
@@ -299,7 +299,7 @@ func TestCapacityChainPackedOperands(t *testing.T) {
 		{"malformed ancestor", [][]byte{nil, instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 0), big.NewInt(0))}, big.NewInt(1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := capacityChain(recipes.Recipe{Steps: tc.steps}, recipes.Value{Source: recipes.Result, Value: tc.index}, map[uint]bool{})
+			_, err := capacityChain(recipes.Recipe{Steps: tc.steps}, recipes.Value{Source: recipes.Result, Value: tc.index}, &capacityNodes{})
 			if err == nil {
 				t.Fatal("invalid capacity dependency accepted")
 			}
@@ -405,5 +405,72 @@ func TestCorruptProbeStopsBeforeRPC(t *testing.T) {
 	}
 	if out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil); err == nil || len(out) != 0 || reader.calls != 0 {
 		t.Fatalf("damaged probe reached execution: %+v %v (%d reads)", out, err, reader.calls)
+	}
+}
+
+func TestCapacityDependenciesAcrossInlineLimit(t *testing.T) {
+	const last = 4096
+	unused := instruction(t, recipes.Min, binaryArgs, big.NewInt(1), big.NewInt(2))
+	r := recipes.Recipe{Steps: make([][]byte, last+1)}
+	for i := range r.Steps {
+		r.Steps[i] = unused
+	}
+	r.Steps[63] = instruction(t, recipes.Min, binaryArgs, value(recipes.Input, 0), big.NewInt(90))
+	r.Steps[64] = instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 63), big.NewInt(50))
+	r.Steps[last] = instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 64), value(recipes.Result, 65))
+
+	var nodes capacityNodes
+	check := func(index int64, want bool) {
+		t.Helper()
+		has, err := capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(index)}, &nodes)
+		if has != want || err != nil {
+			t.Fatalf("step %d: got %v, %v, want %v", index, has, err, want)
+		}
+	}
+	check(63, true)
+	if nodes.rest != nil {
+		t.Fatal("an inline step allocated the sparse table")
+	}
+	check(last, true)
+	check(65, false)
+	if len(nodes.rest) != 3 || nodes.get(62) != unvisited || nodes.get(64) != usesCapacity || nodes.get(65) != independent {
+		t.Fatal("sparse walk did not retain exactly its reachable Min dependencies")
+	}
+
+	for _, previous := range []*big.Int{
+		big.NewInt(last),
+		big.NewInt(last + 1),
+		new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(63)),
+	} {
+		encoded := new(big.Int).Or(value(recipes.Result, 0), previous)
+		r.Steps[last] = instruction(t, recipes.Min, binaryArgs, value(recipes.Result, 63), encoded)
+		if _, err := capacityChain(r, recipes.Value{Source: recipes.Result, Value: big.NewInt(last)}, &capacityNodes{}); err == nil {
+			t.Fatalf("accepted invalid high-index edge to %s", previous)
+		}
+	}
+}
+
+func TestLargeBorrowOwnsOnlyItsReachableMin(t *testing.T) {
+	for _, prefix := range []int{63, 64, 128} {
+		s, r, tree := capacityFixture(t)
+		pad := instruction(t, recipes.Min, binaryArgs, big.NewInt(10), big.NewInt(5))
+		steps := make([][]byte, prefix)
+		for i := range steps {
+			steps[i] = pad
+		}
+		ref := value(recipes.Result, int64(prefix))
+		boundAmount := new(big.Int).Or(new(big.Int).Lsh(big.NewInt(36), 224), ref)
+		manage := instruction(t, recipes.Manage, manageArgs, ref, [][32]byte{tree.Leaves[0].Hash}, [][]*big.Int{{boundAmount}})
+		health := instruction(t, recipes.LessOrEqual, binaryArgs, big.NewInt(1_250_000_000_000_000_000), value(recipes.Result, int64(prefix+2)))
+		r.Steps = append(steps, r.Steps[0], manage, r.Steps[2], health)
+		p := &Provider{}
+		req, err := p.RecipeRequirements(s, r, tree)
+		if err != nil || len(req.Inputs) != 1 || req.Inputs[0] != 0 {
+			t.Fatalf("borrow with %d prefix steps: %+v %v", prefix, req, err)
+		}
+		r.Steps[0] = r.Steps[prefix] // Unrelated low-index Min also consumes Input(0).
+		if _, err := p.RecipeRequirements(s, r, tree); err == nil {
+			t.Fatalf("extra Input(0) consumer authorized by Min at %d", prefix)
+		}
 	}
 }
