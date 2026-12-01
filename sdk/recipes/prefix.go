@@ -147,12 +147,12 @@ func buildPrefix(recipe Recipe, expressions []Value, runtime PrefixRuntime) (pre
 			if err = add(slot.Gate, slot.StepIndex); err != nil {
 				return p, err
 			}
-			p.runtime[slot.Index], err = assembleManage(slot, runtime.Tree, runtime.Actions, used)
+			p.runtime[slot.Index], err = assembleManage(slot, runtime.Tree.lookup, runtime.Actions, used)
 		} else {
 			if err = add(slot.Amount, slot.StepIndex); err != nil {
 				return p, err
 			}
-			p.runtime[slot.Index], err = assembleApproval(slot, runtime.Tree)
+			p.runtime[slot.Index], err = assembleApproval(slot, runtime.Tree.lookup)
 		}
 		if err != nil {
 			return p, err

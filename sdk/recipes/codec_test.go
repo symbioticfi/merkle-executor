@@ -3,6 +3,7 @@ package recipes
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"math/big"
 	"os"
 	"testing"
@@ -310,7 +311,10 @@ func TestPackedOperandAndBindingWidths(t *testing.T) {
 			}
 		})
 	}
-	bindings := decodeBindings([]*big.Int{binding(0xffffffff, input(2))})
+	bindings, err := bindingVector(pack(t, Arguments("uint256[]"), []*big.Int{binding(0xffffffff, input(2))}), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if bindings[0].Offset != 0xffffffff || bindings[0].Value.Source != Input || bindings[0].Value.Value.Uint64() != 2 {
 		t.Fatal("packed binding lost offset or operand")
 	}
@@ -375,5 +379,103 @@ func TestInputLimitMatchesRuntimeBoundary(t *testing.T) {
 		if (inspectErr == nil) != (index == 4095) || (assembleErr == nil) != (index == 4095) {
 			t.Fatalf("index %d: inspect=%v assemble=%v", index, inspectErr, assembleErr)
 		}
+	}
+}
+
+func TestOperandsInstructionBoundaries(t *testing.T) {
+	base := make([]byte, 68)
+	binds := []*big.Int{binding(4, input(2)), binding(36, literal(9))}
+	query := pack(t, queryArgs, testTarget, base, binds, literal(0))
+	recipe := Recipe{Queries: [][]byte{query}}
+	for _, tc := range []struct {
+		name string
+		step []byte
+		want []*big.Int
+	}{
+		{"read", step(Read, pack(t, readArgs, literal(0))), binds},
+		{"call", step(Call, pack(t, callArgs, testTarget, base, binds)), binds},
+		{"manage", manageStep(t, common.Hash{1}, result(1), binds), append([]*big.Int{result(1)}, binds...)},
+		{"approve", step(Approve, pack(t, approveArgs, input(3), testTarget, testTarget, common.Hash{2})), []*big.Int{input(3)}},
+		{"add", step(Add, pack(t, binaryArgs, result(0), input(0))), []*big.Int{result(0), input(0)}},
+		{"mulDiv", step(MulDiv, pack(t, mulDivArgs, result(0), input(0), literal(7))), []*big.Int{result(0), input(0), literal(7)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recipe.Steps = [][]byte{tc.step}
+			values, err := Operands(recipe, 0)
+			if err != nil || len(values) != len(tc.want) {
+				t.Fatalf("operand count %d: %v", len(values), err)
+			}
+			for i, want := range tc.want {
+				if !sameValue(values[i], decodeValue(want)) {
+					t.Fatalf("operand %d differs from the committed instruction", i)
+				}
+			}
+			recipe.Steps = [][]byte{tc.step[:1]}
+			if _, err := Operands(recipe, 0); err == nil {
+				t.Fatalf("empty %s payload accepted", tc.name)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		recipe Recipe
+		index  uint
+	}{
+		{Recipe{}, 0},
+		{Recipe{Steps: [][]byte{nil}}, 0},
+		{Recipe{Steps: [][]byte{{0xff}}}, 0},
+		{Recipe{Steps: [][]byte{step(Read, pack(t, readArgs, literal(1)))}}, 0},
+		{Recipe{Queries: [][]byte{{}}, Steps: [][]byte{step(Read, pack(t, readArgs, literal(0)))}}, 0},
+	} {
+		if _, err := Operands(tc.recipe, tc.index); err == nil {
+			t.Fatal("unreadable instruction accepted")
+		}
+	}
+}
+
+func TestManagedActionIdentityAndTreeScope(t *testing.T) {
+	tree := singleTree(t)
+	hash := tree.Leaves[0].Hash
+	s := manageStep(t, hash, literal(1), []*big.Int{binding(36, input(7))})
+	program := Recipe{Steps: [][]byte{step(Add, pack(t, binaryArgs, literal(1), literal(2))), s, s}}
+	actions, err := ManagedActions(program, tree)
+	if err != nil || len(actions) != 2 || actions[0].Key != "1:0" || actions[1].Key != "2:0" {
+		t.Fatalf("managed actions: %v, err=%v", actions, err)
+	}
+	action := actions[0]
+	if v, err := action.Field(36); err != nil || !sameValue(v, decodeValue(input(7))) {
+		t.Fatalf("managed input binding: %+v, %v", v, err)
+	}
+	for _, at := range []int{4, 35, 37} {
+		if _, err := action.Field(at); err == nil {
+			t.Fatalf("unbound or partial field at %d accepted", at)
+		}
+	}
+	if err := action.Pinned(0, 36); err != nil {
+		t.Fatal(err)
+	}
+	for _, bounds := range [][2]int{{-1, 1}, {0, -1}, {0, 69}, {1, math.MaxInt}, {math.MaxInt, 1}, {36, 1}} {
+		if err := action.Pinned(bounds[0], bounds[1]); err == nil {
+			t.Fatalf("invalid or changeable field %v accepted", bounds)
+		}
+	}
+	unmasked := action
+	unmasked.Leaf.DataMask = make([]byte, len(action.Leaf.Data))
+	if err := unmasked.Pinned(36, 32); err == nil {
+		t.Fatal("runtime-bound bytes accepted as pinned")
+	}
+	if _, err := ManagedActions(program, nil); err == nil {
+		t.Fatal("accepted a missing tree")
+	}
+	if _, err := ManagedActions(Recipe{Steps: [][]byte{{0xff}}}, tree); err == nil {
+		t.Fatal("accepted malformed recipe")
+	}
+	outside := Recipe{Steps: [][]byte{manageStep(t, hash, literal(1), []*big.Int{binding(40, literal(1))})}}
+	if _, err := ManagedActions(outside, tree); err == nil {
+		t.Fatal("accepted binding beyond authorized calldata")
+	}
+	// Reused leaves are authenticated anew on the next operation with this tree.
+	tree.Leaves[0].Data[0] ^= 1
+	if _, _, err := Assemble(program, tree, map[uint]string{7: "9"}, nil, nil); err == nil {
+		t.Fatal("accepted modified permission preimage")
 	}
 }

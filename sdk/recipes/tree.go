@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"math/big"
 	"os"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -149,24 +148,25 @@ func decodeHash(value string) (common.Hash, error) {
 	return common.BytesToHash(data), nil
 }
 
-func (tree *Tree) lookup(hash common.Hash) (Leaf, error) {
+func (tree *Tree) lookup(hash common.Hash) (*Leaf, error) {
 	if tree == nil {
-		return Leaf{}, errors.New("permission tree required")
+		return nil, errors.New("permission tree required")
 	}
-	for _, leaf := range tree.Leaves {
+	for i := range tree.Leaves {
+		leaf := &tree.Leaves[i]
 		if leaf.Hash == hash {
-			derived, err := HashLeaf(leaf)
+			derived, err := HashLeaf(*leaf)
 			if err != nil {
-				return Leaf{}, err
+				return nil, err
 			}
 			if derived != hash || !Proof(tree.Root, hash, leaf.Proof) {
-				return Leaf{}, errors.New("invalid leaf artifact")
+				return nil, errors.New("invalid leaf artifact")
 			}
-			if leaf.Value.Cmp(new(big.Int)) != 0 {
-				return Leaf{}, errors.New("recipe managed actions cannot carry native value")
+			if leaf.Value.Sign() != 0 {
+				return nil, errors.New("recipe managed actions cannot carry native value")
 			}
 			return leaf, nil
 		}
 	}
-	return Leaf{}, errors.Errorf("leaf %s is absent from permission tree", hash)
+	return nil, errors.Errorf("leaf %s is absent from permission tree", hash)
 }

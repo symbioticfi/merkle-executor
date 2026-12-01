@@ -63,7 +63,7 @@ func ManagedActions(recipe Recipe, tree *Tree) ([]ManagedAction, error) {
 			if err = validateBindings(slot.Bindings[i], len(leaf.Data), func(Value) error { return nil }); err != nil {
 				return nil, err
 			}
-			actions = append(actions, ManagedAction{Key: actionKey(slot.StepIndex, i), Step: slot.StepIndex, Slot: slot, Leaf: leaf, Bindings: slot.Bindings[i]})
+			actions = append(actions, ManagedAction{Key: actionKey(slot.StepIndex, i), Step: slot.StepIndex, Slot: slot, Leaf: *leaf, Bindings: slot.Bindings[i]})
 		}
 	}
 	return actions, nil
@@ -71,7 +71,7 @@ func ManagedActions(recipe Recipe, tree *Tree) ([]ManagedAction, error) {
 
 // Pinned checks an identity field is fully committed and cannot be rebound.
 func (a ManagedAction) Pinned(offset, length int) error {
-	if offset < 0 || length < 0 || offset+length > len(a.Leaf.Data) || len(a.Leaf.DataMask) != len(a.Leaf.Data) {
+	if offset < 0 || length < 0 || offset > len(a.Leaf.Data)-length || len(a.Leaf.DataMask) != len(a.Leaf.Data) {
 		return errors.New("identity field exceeds calldata")
 	}
 	for _, mask := range a.Leaf.DataMask[offset : offset+length] {
