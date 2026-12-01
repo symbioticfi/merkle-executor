@@ -102,10 +102,11 @@ func DiscoverCandidates(ctx context.Context, reader Reader, executors, accounts 
 		return nil, err
 	}
 	results := make([]DiscoveryResult, len(snapshots))
-	hints := make([]*recipeEvidence, len(snapshots))
-	matched := make([]bool, len(snapshots))
-	logIndices := map[int]int{}
-	requests = nil
+	// Block number and event topic are identical within each filter. Bound the
+	// address list as well as the number of requests sent by ReadGroup.
+	groupForBlock := make(map[uint64]int)
+	var eventReads []protocolio.ReadRequest
+	var eventMembers []map[common.Address]*DiscoveryResult
 	for i, snapshot := range snapshots {
 		snapshot, err = decodeBatchSnapshot(snapshot, header, reads, indices[i])
 		if err == nil && snapshot.Caller != caller {
@@ -118,65 +119,29 @@ func DiscoverCandidates(ctx context.Context, reader Reader, executors, accounts 
 			results[i].Err = err
 			continue
 		}
-		snapshots[i] = snapshot
 		results[i].Prepared = PreparedRecipe{Snapshot: snapshot, cache: options.Cache}
-		if options.Cache != nil {
-			hints[i] = options.Cache.load(evidenceKey{chainID: options.ChainID.String(), executor: snapshot.Executor})
-			matched[i] = hints[i] != nil && hints[i].hash == snapshot.RecipeHash && hints[i].block == snapshot.RecipeBlock
+		if recipe, ok := options.Cache.authenticated(snapshot, options.ChainID); ok {
+			setPreparedRecipe(&results[i].Prepared, recipe, options.ChainID)
+			continue
 		}
-		if !matched[i] {
-			logIndices[i] = len(requests)
-			requests = append(requests, recipeLogRead(snapshot))
+		group, exists := groupForBlock[snapshot.RecipeBlock]
+		if !exists || len(eventMembers[group]) == protocolio.MaxReadBatch {
+			group = len(eventReads)
+			groupForBlock[snapshot.RecipeBlock] = group
+			block := new(big.Int).SetUint64(snapshot.RecipeBlock)
+			filter := ethereum.FilterQuery{FromBlock: block, ToBlock: block, Topics: [][]common.Hash{{executorABI.GetABI().Events["SetRecipe"].ID}}}
+			eventReads = append(eventReads, protocolio.ReadRequest{Kind: protocolio.ReadLogs, Filter: filter})
+			eventMembers = append(eventMembers, make(map[common.Address]*DiscoveryResult))
 		}
+		eventReads[group].Filter.Addresses = append(eventReads[group].Filter.Addresses, snapshot.Executor)
+		eventMembers[group][snapshot.Executor] = &results[i]
 	}
-	evidence, err := protocolio.ReadGroup(ctx, reader, requests...)
+	evidence, err := protocolio.ReadGroup(ctx, reader, eventReads...)
 	if err != nil {
 		return nil, err
 	}
-	var fallback []protocolio.ReadRequest
-	fallbackIndices := map[int]int{}
-	fromLogs := func(i int, result protocolio.ReadResult) {
-		if result.Err != nil {
-			results[i].Err = errors.Errorf("read recipe events: %w", result.Err)
-			return
-		}
-		recipe, e := recipeFromLogs(snapshots[i], result.Logs)
-		if e != nil {
-			results[i].Err = e
-			return
-		}
-		setPreparedRecipe(&results[i].Prepared, recipe, options.ChainID)
-	}
-	for i, snapshot := range snapshots {
-		if results[i].Err != nil {
-			continue
-		}
-		if matched[i] {
-			hash, hashErr := HashRecipe(hints[i].recipe)
-			_, inspectErr := Inspect(hints[i].recipe)
-			if hashErr == nil && inspectErr == nil && hash == snapshot.RecipeHash {
-				setPreparedRecipe(&results[i].Prepared, hints[i].recipe, options.ChainID)
-				continue
-			}
-		}
-		options.Cache.discard(hints[i])
-		if matched[i] {
-			fallbackIndices[i] = len(fallback)
-			fallback = append(fallback, recipeLogRead(snapshot))
-			continue
-		}
-		fromLogs(i, evidence.At(logIndices[i]))
-	}
-	if len(fallback) != 0 {
-		logs, e := protocolio.ReadGroup(ctx, reader, fallback...)
-		if e != nil {
-			return nil, e
-		}
-		for i := range snapshots {
-			if index, ok := fallbackIndices[i]; ok {
-				fromLogs(i, logs.At(index))
-			}
-		}
+	for i, members := range eventMembers {
+		applyRecipeEvents(members, evidence.At(i), options.ChainID)
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
@@ -194,9 +159,31 @@ func setPreparedRecipe(prepared *PreparedRecipe, recipe Recipe, chainID *big.Int
 	}
 }
 
-func recipeLogRead(snapshot Snapshot) protocolio.ReadRequest {
-	block := new(big.Int).SetUint64(snapshot.RecipeBlock)
-	return protocolio.ReadRequest{Kind: protocolio.ReadLogs, Filter: ethereum.FilterQuery{FromBlock: block, ToBlock: block, Addresses: []common.Address{snapshot.Executor}, Topics: [][]common.Hash{{executorABI.GetABI().Events["SetRecipe"].ID}}}}
+// A missing or malformed event belongs to its executor. A failed filter or a
+// response outside its address list cannot supply evidence for that filter.
+func applyRecipeEvents(members map[common.Address]*DiscoveryResult, read protocolio.ReadResult, chainID *big.Int) {
+	logs := make(map[common.Address][]types.Log, len(members))
+	if read.Err == nil {
+		for _, event := range read.Logs {
+			if members[event.Address] == nil {
+				read.Err = errors.New("SetRecipe log outside requested executors")
+				break
+			}
+			logs[event.Address] = append(logs[event.Address], event)
+		}
+	}
+	for executor, member := range members {
+		if read.Err != nil {
+			member.Err = errors.Errorf("read recipe events: %w", read.Err)
+			continue
+		}
+		recipe, err := recipeFromLogs(member.Prepared.Snapshot, logs[executor])
+		if err != nil {
+			member.Err = err
+			continue
+		}
+		setPreparedRecipe(&member.Prepared, recipe, chainID)
+	}
 }
 
 func batchSnapshotRequests(snapshots []Snapshot, block *big.Int) ([]protocolio.ReadRequest, [][5]int) {
