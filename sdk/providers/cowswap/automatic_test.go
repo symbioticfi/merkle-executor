@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -45,6 +46,26 @@ func boundedCow(t *testing.T) (boundedCowFixture, recipes.Recipe, *recipes.Tree)
 		t.Fatal(err)
 	}
 	return f, r, tree
+}
+
+func rehashBoundedOrder(t *testing.T, r recipes.Recipe, tree *recipes.Tree) {
+	t.Helper()
+	old := tree.Leaves[0].Hash
+	var err error
+	tree.Leaves[0].Hash, err = recipes.HashLeaf(tree.Leaves[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := tree.Leaves[0].Hash, tree.Leaves[1].Hash
+	if a.Cmp(b) > 0 {
+		a, b = b, a
+	}
+	tree.Root = crypto.Keccak256Hash(a[:], b[:])
+	tree.Leaves[0].Proof = []common.Hash{tree.Leaves[1].Hash}
+	tree.Leaves[1].Proof = []common.Hash{tree.Leaves[0].Hash}
+	for i, step := range r.Steps {
+		r.Steps[i] = bytes.ReplaceAll(step, old[:], tree.Leaves[0].Hash[:])
+	}
 }
 
 type cowFixtureTransport func(*http.Request) (*http.Response, error)
@@ -118,6 +139,34 @@ func (r *boundedCowReader) CallContract(ctx context.Context, m ethereum.CallMsg,
 	}
 	return r.negativeChain.CallContract(ctx, m, b)
 }
+func TestAutomaticRejectsInvalidCommittedOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		word    int
+		change  func([]byte)
+		message string
+	}{
+		{"sell address padding", 1, func(w []byte) { w[0] = 1 }, "noncanonical address"},
+		{"zero buy token", 2, func(w []byte) { clear(w) }, "zero recipe identity address"},
+		{"another receiver", 3, func(w []byte) { w[31] ^= 1 }, "recipient must be authenticated account"},
+		{"wide expiry", 6, func(w []byte) { w[27] = 1 }, "expiry exceeds uint32"},
+		{"nonzero signed fee", 8, func(w []byte) { w[31] = 1 }, "full-fill ERC20 sell order"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, r, tree := boundedCow(t)
+			offset := 132 + 32*tc.word // First byte of the order word inside sign calldata.
+			tc.change(tree.Leaves[0].Data[offset : offset+32])
+			rehashBoundedOrder(t, r, tree)
+			s := negativeSnapshot()
+			s.Account = f.Account
+			_, err := (&Automatic{}).RecipeRequirements(s, r, tree)
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("invalid committed order: %v", err)
+			}
+		})
+	}
+}
+
 func TestAutomaticPreparesOriginalBoundedCowRecipe(t *testing.T) {
 	zero, nonzero := common.Hash{}, common.HexToHash("0x1234")
 	for _, tc := range []struct {
@@ -126,7 +175,6 @@ func TestAutomaticPreparesOriginalBoundedCowRecipe(t *testing.T) {
 	}{{"pinned zero", &zero}, {"pinned nonzero", &nonzero}, {"mutable AUTO metadata", nil}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, r, tree := boundedCow(t)
-			old := tree.Leaves[0].Hash
 			if tc.pinned != nil {
 				copy(tree.Leaves[0].Data[356:388], tc.pinned[:])
 			} else {
@@ -134,21 +182,7 @@ func TestAutomaticPreparesOriginalBoundedCowRecipe(t *testing.T) {
 					tree.Leaves[0].DataMask[i] = 255
 				}
 			}
-			var err error
-			tree.Leaves[0].Hash, err = recipes.HashLeaf(tree.Leaves[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			a, b := tree.Leaves[0].Hash, tree.Leaves[1].Hash
-			if a.Cmp(b) > 0 {
-				a, b = b, a
-			}
-			tree.Root = crypto.Keccak256Hash(a[:], b[:])
-			tree.Leaves[0].Proof = []common.Hash{tree.Leaves[1].Hash}
-			tree.Leaves[1].Proof = []common.Hash{tree.Leaves[0].Hash}
-			for i, step := range r.Steps {
-				r.Steps[i] = bytes.ReplaceAll(step, old[:], tree.Leaves[0].Hash[:])
-			}
+			rehashBoundedOrder(t, r, tree)
 			chain := &boundedCowReader{settlement: f.Settlement}
 			s := negativeSnapshot()
 			s.Account = f.Account
