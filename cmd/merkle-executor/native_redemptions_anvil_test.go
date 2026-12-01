@@ -241,6 +241,7 @@ func TestAnvilNativeRedemptionsAtomicityAndInProcessReorg(t *testing.T) {
 	cfg.Signer.Address = caller.Hex()
 	cfg.Curator.URL = curator.URL + "/api/v1"
 	cfg.Strategies = []string{strings.ToLower(executor.Hex())}
+	cfg.Chain.BundleRelayURLs = []string{localBundleRelay(t, client)}
 	path := writeCLIConfig(t, t.TempDir(), cfg)
 	t.Setenv(cfg.Signer.KeyEnv, hex.EncodeToString(crypto.FromECDSA(key)))
 	assertBalances := func(claimed bool) {

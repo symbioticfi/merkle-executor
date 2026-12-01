@@ -34,9 +34,11 @@ type Curator struct {
 }
 
 type Chain struct {
-	RPCURL      string `yaml:"rpcUrl"`
-	WriteRPCURL string `yaml:"writeRpcUrl"`
-	ChainID     uint64 `yaml:"chainId"`
+	RPCURL           string   `yaml:"rpcUrl"`
+	WriteRPCURL      string   `yaml:"writeRpcUrl"` // Accepted for existing configuration files.
+	ChainID          uint64   `yaml:"chainId"`
+	BundleRelayURLs  []string `yaml:"bundleRelayUrls"`
+	BundleAuthKeyEnv string   `yaml:"bundleAuthKeyEnv"`
 }
 type Signer struct {
 	Address string `yaml:"address"`
@@ -79,9 +81,11 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.Chain.WriteRPCURL, err = expandEndpoint(cfg.Chain.WriteRPCURL, "chain.writeRpcUrl")
-	if err != nil {
-		return nil, err
+	for i, endpoint := range cfg.Chain.BundleRelayURLs {
+		cfg.Chain.BundleRelayURLs[i], err = expandEndpoint(endpoint, "chain.bundleRelayUrls")
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Mode == "" {
 		cfg.Mode = "simulate"
@@ -123,17 +127,12 @@ func (c *Config) Validate() error {
 	if c.Chain.ChainID == 0 {
 		return errors.New("positive chainId required")
 	}
-	for _, endpoint := range []string{c.Chain.RPCURL, c.Chain.WriteRPCURL} {
-		if endpoint == "" {
-			continue
-		}
-		u, err := url.Parse(endpoint)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return errors.New("RPC endpoint must be HTTP(S)")
-		}
-	}
 	if c.Chain.RPCURL == "" {
 		return errors.New("rpcUrl required")
+	}
+	rpcURL, err := url.Parse(c.Chain.RPCURL)
+	if err != nil || rpcURL.Host == "" || (rpcURL.Scheme != "http" && rpcURL.Scheme != "https") {
+		return errors.New("RPC endpoint must be HTTP(S)")
 	}
 	if c.Signer.Address != "" {
 		if _, err := parse.Address(c.Signer.Address); err != nil {

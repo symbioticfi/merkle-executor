@@ -126,3 +126,18 @@ func TestRouteExecutionBatchUsesExecuteGrant(t *testing.T) {
 		t.Fatalf("wrong atomic forwarding: %v", err)
 	}
 }
+
+func TestRoutedBatchRejectsIncompatibleCallsBeforeSimulation(t *testing.T) {
+	manager := accessmanager.NewAccessManager()
+	target := common.Address{1}
+	first := RoutedExecution{ExecutorCall{Executor: target, Data: manager.PackExecute(common.Address{3}, nil)}, true}
+	for _, second := range []RoutedExecution{
+		{ExecutorCall{Executor: common.Address{5}, Data: first.Call.Data}, true},
+		{Call: first.Call},
+		{ExecutorCall{Executor: target, Data: manager.PackMulticall(nil)}, true},
+	} {
+		if _, err := BatchRoutedExecutions(t.Context(), nil, []RoutedExecution{first, second}, common.Address{2}, big.NewInt(123), 500_000); err == nil {
+			t.Fatalf("accepted incompatible call: %+v", second)
+		}
+	}
+}
