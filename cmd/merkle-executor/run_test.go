@@ -375,7 +375,7 @@ func runService(t *testing.T, ctx context.Context, path, outcome string, count i
 				if !found || err != nil {
 					t.Fatalf("invalid iteration metric %q", line)
 				}
-				if strings.Contains(line, `outcome="error"`) {
+				if outcome != "error" && strings.Contains(line, `outcome="error"`) {
 					if value != 0 {
 						t.Fatalf("daemon reported an iteration failure: %s", line)
 					}

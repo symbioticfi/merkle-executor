@@ -237,6 +237,45 @@ func TestApprovalSupportsPinnedAndPartialAmountMasks(t *testing.T) {
 	}
 }
 
+func TestSharedPermissionAcrossManageAndApprove(t *testing.T) {
+	tree := singleTree(t)
+	leaf := tree.Leaves[0]
+	spender := common.HexToAddress("0x1234")
+	for _, tc := range []struct {
+		name         string
+		binding      uint32
+		token        common.Address
+		approvalHash common.Hash
+		wantErr      bool
+	}{
+		{"shared permission", 36, leaf.Target, leaf.Hash, false},
+		{"binding past leaf calldata", 37, leaf.Target, leaf.Hash, true},
+		{"approval belongs to another token", 36, spender, leaf.Hash, true},
+		{"unknown approval permission", 36, leaf.Target, common.HexToHash("0x42"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Recipe{Steps: [][]byte{
+				manageStep(t, leaf.Hash, literal(1), []*big.Int{binding(tc.binding, literal(1))}),
+				step(Approve, pack(t, approveArgs, literal(7), tc.token, spender, tc.approvalHash)),
+				step(Add, pack(t, binaryArgs, literal(1), literal(1))),
+			}}
+			// The prefix must replay both effects before producing this numeric result.
+			validationErr := ValidatePrefix(r, []Value{{Source: Result, Value: big.NewInt(2)}}, PrefixRuntime{Tree: tree})
+			calldata, used, err := Assemble(r, tree, nil, nil, nil)
+			if (validationErr != nil) != tc.wantErr || (err != nil) != tc.wantErr {
+				t.Fatalf("prefix error %v, assembly error %v", validationErr, err)
+			}
+			if tc.wantErr {
+				if len(calldata) != 0 || len(used) != 0 {
+					t.Fatal("failed assembly leaked a partial execution or permission list")
+				}
+			} else if len(calldata) == 0 || len(used) != 1 || used[0] != leaf.Hash {
+				t.Fatal("shared permission missing or listed twice")
+			}
+		})
+	}
+}
+
 func TestSkippedBindingInputsAreOptional(t *testing.T) {
 	tree := singleTree(t)
 	recipe := Recipe{Steps: [][]byte{manageStep(t, tree.Leaves[0].Hash, input(0), []*big.Int{binding(36, input(2))})}}

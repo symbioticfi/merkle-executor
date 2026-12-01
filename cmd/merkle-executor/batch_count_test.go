@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -325,6 +326,29 @@ func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certifica
 	if !found {
 		t.Fatal("host plan lost the authenticated Merkl claim")
 	}
+
+	t.Run("redirected permissions", func(t *testing.T) {
+		var followed atomic.Int32
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			followed.Add(1)
+			_, _ = w.Write(certificate)
+		}))
+		defer other.Close()
+		redirect := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+		defer redirect.Close()
+		input := cfg
+		input.Curator.URL = redirect.URL
+		path := writeCLIConfig(t, t.TempDir(), input)
+		if out, err := executeCLI(t, "plan", "--config", path); err == nil || !strings.Contains(err.Error(), "307") || out != "" {
+			t.Fatalf("redirected certificate produced plan %q, error %v", out, err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		runService(t, ctx, path, "error", 1)
+		if n := followed.Load(); n != 0 {
+			t.Fatalf("forwarded %d permission requests to a redirected origin", n)
+		}
+	})
 
 	// Cancel while fetching permissions. The simulate loop must stop before any submission.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
