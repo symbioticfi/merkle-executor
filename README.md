@@ -98,6 +98,12 @@ capacity probing. Other native operations execute through committed recipes. Liq
 Lane connector acquisition and calldata construction belong to vault-solver.
 See [provider contracts and supported shapes](docs/PROVIDERS.md).
 
+Base 3F claims run from an Ethereum mainnet recipe. Set `chain.baseRpcUrl` to a
+read-only Base mainnet endpoint so the executor can find settled requests from
+the [Base 3F factory](https://docs.3f.xyz/protocol/deployments/?chain=base). The
+[Base Sepolia 3F deployment](https://docs.3f.xyz/protocol/deployments/?chain=base-sepolia)
+settles in mock USDC and needs a separate testnet claim path.
+
 ## Development
 
 ```sh
