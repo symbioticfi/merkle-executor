@@ -55,9 +55,9 @@ func derive(s provider.Snapshot, r recipes.Recipe, tree *recipes.Tree) (config, 
 	if err != nil {
 		return config{}, false, err
 	}
-	if s.ChainID != nil && s.ChainID.Cmp(big.NewInt(1)) == 0 && len(r.Queries) == 0 && len(actions) == 2 &&
-		actions[0].Step == actions[1].Step && unconditional(actions[0]) && baseClaimAmountChecked(r, actions[0].Step) {
-		if manager, ok := baseClaimLayout(actions[0], actions[1], s.Account); ok {
+	if s.ChainID != nil && s.ChainID.Cmp(big.NewInt(1)) == 0 && len(r.Queries) == 0 && len(actions) == 4 &&
+		actions[0].Step == actions[3].Step && unconditional(actions[0]) && baseClaimAmountChecked(r, actions[0].Step) {
+		if manager, ok := baseClaimLayout(actions, s.Account); ok {
 			return config{Factory: baseFactory, BaseManager: manager}, true, nil
 		}
 	}

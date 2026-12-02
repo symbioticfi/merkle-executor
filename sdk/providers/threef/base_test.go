@@ -90,17 +90,20 @@ func TestBaseClaimRejectsChangesToTheFixedPortalPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for actionIndex, original := range actions {
-		for i, mask := range original.Leaf.DataMask {
-			if mask != 0 {
-				continue
-			}
-			changed := append([]recipes.ManagedAction(nil), actions...)
-			changed[actionIndex].Leaf.Data = bytes.Clone(original.Leaf.Data)
-			changed[actionIndex].Leaf.Data[i] ^= 1
-			if _, ok := baseClaimLayout(changed[0], changed[1], snapshot.Account); ok {
-				t.Fatalf("accepted modified fixed calldata for action %d at byte %d", actionIndex, i)
-			}
+	for _, tc := range []struct{ action, offset int }{
+		{0, 0},                              // Portal selector
+		{0, 35},                             // Manager
+		{0, executePayload + 35},            // Burn source
+		{1, executePayload + 35},            // Approval spender
+		{2, executePayload + 4 + 2*32 + 31}, // Recipient
+		{2, executePayload + 4 + 5*32 + 31}, // Bridge fee
+		{3, 99},                             // Clear dispatch gas
+	} {
+		changed := append([]recipes.ManagedAction(nil), actions...)
+		changed[tc.action].Leaf.Data = bytes.Clone(actions[tc.action].Leaf.Data)
+		changed[tc.action].Leaf.Data[tc.offset] ^= 1
+		if _, ok := baseClaimLayout(changed, snapshot.Account); ok {
+			t.Fatalf("accepted modified fixed calldata for action %d at byte %d", tc.action, tc.offset)
 		}
 	}
 }

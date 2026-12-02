@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	BaseChainID       = 8453
-	basePortalPayload = 4 + 6*32
-	basePortalGas     = 1_000_000
+	BaseChainID   = 8453
+	basePortalGas = 1_000_000
+	// ABI offsets for depositTransaction(..., execute(target, data)).
+	portalPayload  = 4 + 6*32
+	executeTarget  = portalPayload + 4
+	executePayload = executeTarget + 3*32
 )
 
 var (
@@ -32,11 +35,13 @@ var (
 
 	assetSelector   = selector("asset()")
 	depositSelector = selector("depositTransaction(address,uint256,uint64,bool,bytes)")
+	executeSelector = selector("execute(address,bytes)")
 	roleSelector    = selector("hasRole(uint64,address)")
 	approveSelector = selector("approve(address,uint256)")
 	burnSelector    = selector("depositForBurn(uint256,uint32,bytes32,address,bytes32,uint256,uint32)")
 
 	depositArgs = recipes.Arguments("address", "uint256", "uint64", "bool", "bytes")
+	executeArgs = accessmanager.NewAccessManager().GetABI().Methods["execute"].Inputs
 	roleArgs    = recipes.Arguments("uint64", "address")
 	roleResult  = recipes.Arguments("bool", "uint32")
 	approveArgs = recipes.Arguments("address", "uint256")
@@ -50,52 +55,63 @@ type BaseReader interface {
 
 func selector(sig string) []byte { return crypto.Keccak256([]byte(sig))[:4] }
 
-func basePortalDeposit(manager common.Address, payload []byte) []byte {
-	return append(bytes.Clone(depositSelector), packed(depositArgs, manager, new(big.Int), uint64(basePortalGas), false, payload)...)
-}
-
-func baseRedeemTemplate(manager common.Address) []byte {
-	burn := request.NewThreeFRequest().PackBurnAll(manager, manager)
-	return basePortalDeposit(manager, accessmanager.NewAccessManager().PackExecute(common.Address{}, burn))
-}
-
-func baseBridgeTemplate(manager, recipient common.Address, amount *big.Int) []byte {
-	executor := accessmanager.NewAccessManager()
-	approval := func(value *big.Int) []byte {
-		data := append(bytes.Clone(approveSelector), packed(approveArgs, baseMessenger, value)...)
-		return executor.PackExecute(baseUSDC, data)
+// baseCall decodes one pinned portal dispatch. Only the declared argument word may vary.
+func baseCall(action recipes.ManagedAction, bindingOffset int, source uint8, value int64) (common.Address, common.Address, []byte, bool) {
+	data := action.Leaf.Data
+	if action.Leaf.Target != basePortal || action.Leaf.Value.Sign() != 0 ||
+		!bytes.HasPrefix(data, depositSelector) || len(data) < bindingOffset+32 ||
+		len(action.Bindings) != 1 || action.Pinned(0, bindingOffset) != nil ||
+		action.Pinned(bindingOffset+32, len(data)-bindingOffset-32) != nil {
+		return common.Address{}, common.Address{}, nil, false
 	}
-	burn := append(bytes.Clone(burnSelector), packed(burnArgs, amount, uint32(0), [32]byte(common.BytesToHash(recipient[:])), baseUSDC, [32]byte{}, new(big.Int), uint32(2000))...)
-	return basePortalDeposit(manager, executor.PackMulticall([][]byte{
-		approval(amount), executor.PackExecute(baseMessenger, burn), approval(new(big.Int)),
-	}))
+	binding, err := action.Field(bindingOffset)
+	if err != nil || binding.Source != source || !binding.Value.IsInt64() || binding.Value.Int64() != value {
+		return common.Address{}, common.Address{}, nil, false
+	}
+	maskOffset := bindingOffset
+	if bindingOffset == executeTarget && action.Leaf.DataMask[bindingOffset] == 0 {
+		maskOffset += 12
+	}
+	for i := bindingOffset; i < bindingOffset+32; i++ {
+		want := byte(0)
+		if i >= maskOffset {
+			want = 255
+		}
+		if action.Leaf.DataMask[i] != want {
+			return common.Address{}, common.Address{}, nil, false
+		}
+	}
+
+	args, err := depositArgs.Unpack(data[4:])
+	if err != nil {
+		return common.Address{}, common.Address{}, nil, false
+	}
+	manager, payload := args[0].(common.Address), args[4].([]byte)
+	if manager == (common.Address{}) || args[1].(*big.Int).Sign() != 0 ||
+		args[2].(uint64) != basePortalGas || args[3].(bool) ||
+		!bytes.HasPrefix(payload, executeSelector) ||
+		len(data) < portalPayload+len(payload) || !bytes.Equal(data[portalPayload:portalPayload+len(payload)], payload) {
+		return common.Address{}, common.Address{}, nil, false
+	}
+	call, err := executeArgs.Unpack(payload[4:])
+	if err != nil {
+		return common.Address{}, common.Address{}, nil, false
+	}
+	target, inner := call[0].(common.Address), call[1].([]byte)
+	if len(data) < executePayload+len(inner) ||
+		!bytes.Equal(data[executePayload:executePayload+len(inner)], inner) {
+		return common.Address{}, common.Address{}, nil, false
+	}
+	return manager, target, inner, true
 }
 
-// matchBaseAction allows only the given input-bound ABI words to vary.
-func matchBaseAction(action recipes.ManagedAction, expected []byte, input uint64, offsets ...int) bool {
-	data, mask := action.Leaf.Data, action.Leaf.DataMask
-	if action.Leaf.Target != basePortal || action.Leaf.Value.Sign() != 0 || len(data) != len(expected) ||
-		len(mask) != len(expected) || len(action.Bindings) != len(offsets) {
+func baseApproval(action recipes.ManagedAction, manager common.Address, source uint8, value int64) bool {
+	to, target, data, ok := baseCall(action, executePayload+4+32, source, value)
+	if !ok || to != manager || target != baseUSDC || !bytes.HasPrefix(data, approveSelector) || len(data) != 4+2*32 {
 		return false
 	}
-	normalized := bytes.Clone(data)
-	expectedMask := make([]byte, len(expected))
-	for i, offset := range offsets {
-		binding := action.Bindings[i]
-		if int(binding.Offset) != offset || binding.Value.Source != recipes.Input || !binding.Value.Value.IsUint64() ||
-			binding.Value.Value.Uint64() != input {
-			return false
-		}
-		start := offset
-		if input == 0 && mask[offset] == 0 {
-			start += 12
-		}
-		clear(normalized[start : offset+32])
-		for at := start; at < offset+32; at++ {
-			expectedMask[at] = 255
-		}
-	}
-	return bytes.Equal(mask, expectedMask) && bytes.Equal(normalized, expected)
+	args, err := approveArgs.Unpack(data[4:])
+	return err == nil && args[0].(common.Address) == baseMessenger
 }
 
 func baseClaimAmountChecked(recipe recipes.Recipe, at uint) bool {
@@ -119,24 +135,21 @@ func baseClaimAmountChecked(recipe recipes.Recipe, at uint) bool {
 	return positive
 }
 
-func baseClaimLayout(redeem, bridge recipes.ManagedAction, recipient common.Address) (common.Address, bool) {
-	if len(redeem.Leaf.Data) < 36 {
+func baseClaimLayout(actions []recipes.ManagedAction, recipient common.Address) (common.Address, bool) {
+	manager, _, data, ok := baseCall(actions[0], executeTarget, recipes.Input, 0)
+	if !ok || !bytes.Equal(data, request.NewThreeFRequest().PackBurnAll(manager, manager)) ||
+		!baseApproval(actions[1], manager, recipes.Input, 1) ||
+		!baseApproval(actions[3], manager, recipes.Literal, 0) {
 		return common.Address{}, false
 	}
-	manager := common.BytesToAddress(redeem.Leaf.Data[4:36])
-	if manager == (common.Address{}) || !matchBaseAction(redeem, baseRedeemTemplate(manager), 0, basePortalPayload+4) {
+	to, target, data, ok := baseCall(actions[2], executePayload+4, recipes.Input, 1)
+	if !ok || to != manager || target != baseMessenger || !bytes.HasPrefix(data, burnSelector) || len(data) != 4+7*32 {
 		return common.Address{}, false
 	}
-	// Mark the two amount words in the otherwise fixed CCTP batch.
-	marker := bytes.Repeat([]byte{0x76}, 32)
-	marked := baseBridgeTemplate(manager, recipient, new(big.Int).SetBytes(marker))
-	first := bytes.Index(marked, marker)
-	if first < 0 {
-		return common.Address{}, false
-	}
-	tail := first + len(marker)
-	second := bytes.Index(marked[tail:], marker)
-	if second < 0 || !matchBaseAction(bridge, baseBridgeTemplate(manager, recipient, new(big.Int)), 1, first, tail+second) {
+	args, err := burnArgs.Unpack(data[4:])
+	if err != nil || args[1].(uint32) != 0 || args[2].([32]byte) != [32]byte(common.BytesToHash(recipient[:])) ||
+		args[3].(common.Address) != baseUSDC || args[4].([32]byte) != [32]byte{} ||
+		args[5].(*big.Int).Sign() != 0 || args[6].(uint32) != 2000 {
 		return common.Address{}, false
 	}
 	return manager, true
