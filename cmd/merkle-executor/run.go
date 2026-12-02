@@ -106,6 +106,18 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 			client.Close()
 		}
 	}()
+	var base threef.BaseReader
+	if cfg.Chain.BaseRPCURL != "" {
+		baseContext, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
+		baseClient, dialErr := chain.Dial(baseContext, cfg.Chain.BaseRPCURL, "", big.NewInt(threef.BaseChainID), common.HexToAddress(config.StandardMulticall3))
+		cancel()
+		if dialErr != nil {
+			return nil, errors.New("connect to Base RPC for 3F claims")
+		}
+		base = baseClient
+		close := flush
+		flush = func() { baseClient.Close(); close() }
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: config.DefaultHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
@@ -144,7 +156,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 		if err != nil {
 			return nil, errors.Errorf("configure Aave capacity: %w", err)
 		}
-		claims, err := threef.NewAutomatic(provider.Deps{Chain: client})
+		claims, err := threef.NewAutomaticWithBase(provider.Deps{Chain: client}, base)
 		if err != nil {
 			return nil, errors.Errorf("configure 3F claims: %w", err)
 		}
