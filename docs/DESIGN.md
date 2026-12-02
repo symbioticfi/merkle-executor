@@ -187,5 +187,11 @@ probe's forwarding loop does not reproduce the manager's in-flight execution
 marker. Recipes that rely on this marker can observe different probe results. Admission closes the canonical
 block pins after the original simulation and result checks.
 Other SDK hosts retain their full outer transaction simulation and fresh identity checks.
+For single-recipe callers, `recipes.PrepareExecution` can try empty runtime
+payloads for result-gated `Manage` steps before a caller-supplied boundary.
+It keeps explicit action replacements and simulates the exact routed call.
+If the contract rejects the compact call, the SDK assembles and simulates
+the full payload. Any returned call has passed fresh identity and role checks
+and simulation.
 The helper does not infer an authority from arbitrary account bytecode, schedule
 delayed calls, grant roles, or change any recipe instruction or permission.
