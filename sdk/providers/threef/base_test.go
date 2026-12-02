@@ -9,6 +9,7 @@ import (
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	request "github.com/symbioticfi/merkle-executor/sdk/bindings/threefrequest"
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
 
@@ -27,11 +28,18 @@ func (c *baseChainFixture) CallContract(ctx context.Context, msg ethereum.CallMs
 	if block == nil || block.Int64() != 12 {
 		c.t.Fatal("unpinned Base read")
 	}
-	if *msg.To == c.account && bytes.Equal(msg.Data, ethereumAccountSelector) {
-		return common.LeftPadBytes(c.ethereumAccount.Bytes(), 32), nil
+	if *msg.To == c.account && bytes.HasPrefix(msg.Data, roleSelector) {
+		want := common.BigToAddress(new(big.Int).Add(c.ethereumAccount.Big(), baseAliasOffset))
+		return packed(roleResult, common.BytesToAddress(msg.Data[36:68]) == want, uint32(0)), nil
 	}
 	if bytes.Equal(msg.Data, assetSelector) {
 		return common.LeftPadBytes(c.assets[*msg.To].Bytes(), 32), nil
+	}
+	if bytes.Equal(msg.Data, request.NewThreeFRequest().PackBurnAll(c.account, c.account)) {
+		if msg.From != c.account {
+			c.t.Fatal("redemption was not simulated from the maker")
+		}
+		return packed(request.NewThreeFRequest().GetABI().Methods["burnAll"].Outputs, big.NewInt(200), big.NewInt(5), big.NewInt(100), big.NewInt(3)), nil
 	}
 	return c.chainFixture.CallContract(ctx, msg, block)
 }
@@ -54,17 +62,20 @@ func TestBaseClaimsUseTheCompiledRecipeAndOnlyReadyUSDCRequests(t *testing.T) {
 	}
 	p := &Provider{base: base}
 	requirements, err := p.RecipeRequirements(s, recipe, tree)
-	if err != nil || len(requirements.Actions) != 1 || requirements.Actions[0] != cfg.Key {
+	if err != nil || len(requirements.Inputs) != 2 || requirements.Inputs[0] != 0 || requirements.Inputs[1] != 1 || len(requirements.Actions) != 0 {
 		t.Fatalf("Base claim requirements %+v: %v", requirements, err)
 	}
 	out, err := p.PrepareRecipe(t.Context(), s, recipe, tree, nil)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("got %d eligible Base claim(s): %v", len(out), err)
 	}
-	if got := common.BytesToAddress(out[0].Actions[cfg.Key][cfg.Offset : cfg.Offset+32]); got != first {
+	if got := out[0].Inputs[0]; got != first.Big().String() {
 		t.Fatalf("claimed %s, want %s", got, first)
 	}
-	if _, _, err := recipes.Assemble(recipe, tree, nil, out[0].Actions, nil); err != nil {
+	if got := out[0].Inputs[1]; got != "103" {
+		t.Fatalf("bridge amount %s, want the sum of simulated principal and yield", got)
+	}
+	if _, _, err := recipes.Assemble(recipe, tree, out[0].Inputs, nil, nil); err != nil {
 		t.Fatalf("provider output does not satisfy actual Curator permissions: %v", err)
 	}
 	base.ethereumAccount = common.HexToAddress("0x1234")
@@ -74,24 +85,22 @@ func TestBaseClaimsUseTheCompiledRecipeAndOnlyReadyUSDCRequests(t *testing.T) {
 }
 
 func TestBaseClaimRejectsChangesToTheFixedPortalPayload(t *testing.T) {
-	_, recipe, tree := readFixture(t, "testdata/frontend-base-claim.json")
+	snapshot, recipe, tree := readFixture(t, "testdata/frontend-base-claim.json")
 	actions, err := recipes.ManagedActions(recipe, tree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, mask := range actions[0].Leaf.DataMask {
-		if mask != 0 {
-			continue
-		}
-		changed := actions[0]
-		changed.Leaf.Data = bytes.Clone(changed.Leaf.Data)
-		changed.Leaf.Data[i] ^= 1
-		// The fixed nonzero manager is derived, then independently checked on Base.
-		if i >= 16 && i < 36 {
-			continue
-		}
-		if _, ok := baseClaimLayout(changed); ok {
-			t.Fatalf("accepted modified fixed portal calldata byte %d", i)
+	for actionIndex, original := range actions {
+		for i, mask := range original.Leaf.DataMask {
+			if mask != 0 {
+				continue
+			}
+			changed := append([]recipes.ManagedAction(nil), actions...)
+			changed[actionIndex].Leaf.Data = bytes.Clone(original.Leaf.Data)
+			changed[actionIndex].Leaf.Data[i] ^= 1
+			if _, ok := baseClaimLayout(changed[0], changed[1], snapshot.Account); ok {
+				t.Fatalf("accepted modified fixed calldata for action %d at byte %d", actionIndex, i)
+			}
 		}
 	}
 }

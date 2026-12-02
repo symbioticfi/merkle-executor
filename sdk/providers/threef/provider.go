@@ -55,25 +55,32 @@ func derive(s provider.Snapshot, r recipes.Recipe, tree *recipes.Tree) (config, 
 	if err != nil {
 		return config{}, false, err
 	}
+	if s.ChainID != nil && s.ChainID.Cmp(big.NewInt(1)) == 0 && len(r.Queries) == 0 && len(actions) == 2 &&
+		actions[0].Step == actions[1].Step && unconditional(actions[0]) && baseClaimAmountChecked(r, actions[0].Step) {
+		if manager, ok := baseClaimLayout(actions[0], actions[1], s.Account); ok {
+			return config{Factory: baseFactory, BaseManager: manager}, true, nil
+		}
+	}
 	if len(r.Queries) != 0 || len(r.Steps) != 1 || len(actions) != 1 {
 		return config{}, false, nil
 	}
 	a := actions[0]
-	if a.Slot.Gate.Source != recipes.Literal || a.Slot.Gate.Value.Cmp(big.NewInt(1)) != 0 || len(a.Slot.Leaves) != 1 {
+	if !unconditional(a) || len(a.Slot.Leaves) != 1 {
 		return config{}, false, nil
-	}
-	if s.ChainID != nil && s.ChainID.Cmp(big.NewInt(1)) == 0 {
-		if manager, ok := baseClaimLayout(a); ok {
-			return config{Key: a.Key, Factory: baseFactory, Offset: basePortalClaimWord, Template: a.Leaf.Data, BaseManager: manager}, true, nil
-		}
 	}
 	f, at, ok := claimLayout(a, s.Account)
 	return config{Key: a.Key, Factory: f, Offset: at, Template: a.Leaf.Data}, ok, nil
+}
+func unconditional(a recipes.ManagedAction) bool {
+	return a.Slot.Gate.Source == recipes.Literal && a.Slot.Gate.Value.Cmp(big.NewInt(1)) == 0
 }
 func (*Provider) RecipeRequirements(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (keeper.RecipeRequirements, error) {
 	c, ok, err := derive(s, r, t)
 	if !ok || err != nil {
 		return keeper.RecipeRequirements{}, err
+	}
+	if c.BaseManager != (common.Address{}) {
+		return keeper.RecipeRequirements{Inputs: []uint{0, 1}}, nil
 	}
 	return keeper.RecipeRequirements{Actions: []string{c.Key}}, nil
 }
@@ -163,6 +170,16 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 				if !bytes.Equal(asset, common.LeftPadBytes(baseUSDC.Bytes(), 32)) {
 					continue
 				}
+				amount, err := quoteBaseRedemption(ctx, reader, s, address)
+				if err != nil {
+					return nil, err
+				}
+				if amount.Sign() > 0 {
+					outputs = append(outputs, provider.Output{Inputs: map[uint]string{
+						0: address.Big().String(), 1: amount.String(),
+					}})
+				}
+				continue
 			}
 			payload := bytes.Clone(c.Template)
 			copy(payload[c.Offset:c.Offset+32], common.LeftPadBytes(address.Bytes(), 32))

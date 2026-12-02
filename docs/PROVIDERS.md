@@ -86,6 +86,16 @@ requires a separate committed recipe with fresh reads, eligibility gates and out
 guards. Off-chain providers retain their own authorization and settlement evidence
 checks.
 
+### Base 3F claims
+
+Set `chain.baseRpcUrl` for the Ethereum strategy. The provider checks the
+strategy alias's Base AccessManager role, finds its redeemable USDC requests
+from the Base 3F factory, and simulates `burnAll` at the pinned Base block.
+The recipe uses that quote as one input for both the CCTP approval and burn.
+The two portal deposits execute independently on Base. If redemption fails
+or pays less than the quote, an already queued bridge can use idle USDC
+held by the manager. CCTP delivery on Ethereum is a separate action.
+
 ## Shared numerical prefix and read batching
 
 The planner unions every adapter's dependencies. Adapters requiring no numerical
