@@ -34,7 +34,14 @@ func TestProcessExitReportsCommandFailure(t *testing.T) {
 }
 
 func TestStartupRejectsWrongChainAndMissingDiscovery(t *testing.T) {
-	for _, tc := range []struct{ name, chain, want string }{{"wrong chain", "0x1", "chain identity mismatch"}, {"missing head", "0x7a69", "pin executor discovery failed"}} {
+	for _, tc := range []struct {
+		name, chain, want string
+		base              bool
+	}{
+		{name: "wrong chain", chain: "0x1", want: "chain identity mismatch"},
+		{name: "missing head", chain: "0x7a69", want: "pin executor discovery failed"},
+		{name: "Base endpoint serves Ethereum", chain: "0x1", want: "connect to Base RPC for 3F claims", base: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
@@ -57,6 +64,10 @@ func TestStartupRejectsWrongChainAndMissingDiscovery(t *testing.T) {
 			defer server.Close()
 			cfg := testCLIConfig("")
 			cfg.Chain.RPCURL = server.URL
+			if tc.base {
+				cfg.Chain.ChainID = 1
+				cfg.Chain.BaseRPCURL = server.URL
+			}
 			out, err := executeCLI(t, "plan", "--config", writeCLIConfig(t, t.TempDir(), cfg))
 			if err == nil || !strings.Contains(err.Error(), tc.want) || out != "" {
 				t.Fatalf("out=%q err=%v", out, err)
@@ -70,7 +81,7 @@ func TestPlanAndProviderStartupRejectIncompleteInputs(t *testing.T) {
 	if err := (&environment{}).writePlan(&out, keeper.ExecutionPlan{}); err == nil || !strings.Contains(err.Error(), "empty executor batch") || out.Len() != 0 {
 		t.Fatalf("invalid plan: %q %v", &out, err)
 	}
-	ps, err := strategyProviders(provider.Deps{})
+	ps, err := strategyProviders(provider.Deps{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "cowswap") || len(ps) != 0 {
 		t.Fatalf("missing chain: %v, %v", ps, err)
 	}

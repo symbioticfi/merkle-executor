@@ -6,6 +6,8 @@ curator:
 chain:
   chainId: 1
   rpcUrl: http://127.0.0.1:8545
+  # Read-only Base endpoint for Base 3F claims.
+  # baseRpcUrl: ${BASE_RPC_URL}
 # Required for send mode: choose an absolute fee ceiling for this deployment.
 # txManager:
 #   maxFeeGwei: 30

@@ -23,7 +23,12 @@ import (
 
 func fixture(t *testing.T) (provider.Snapshot, recipes.Recipe, *recipes.Tree) {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/frontend-claim.json")
+	return readFixture(t, "testdata/frontend-claim.json")
+}
+
+func readFixture(t *testing.T, path string) (provider.Snapshot, recipes.Recipe, *recipes.Tree) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

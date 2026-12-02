@@ -106,6 +106,18 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 			client.Close()
 		}
 	}()
+	var base threef.BaseReader
+	if cfg.Chain.BaseRPCURL != "" {
+		baseContext, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
+		baseClient, dialErr := chain.Dial(baseContext, cfg.Chain.BaseRPCURL, "", big.NewInt(threef.BaseChainID), common.HexToAddress(config.StandardMulticall3))
+		cancel()
+		if dialErr != nil {
+			return nil, errors.New("connect to Base RPC for 3F claims")
+		}
+		base = baseClient
+		close := flush
+		flush = func() { baseClient.Close(); close() }
+	}
 	source, err := permissions.New(cfg.Curator.URL, httpClient, client)
 	if err != nil {
 		return nil, err
@@ -127,7 +139,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	strategies := make([]keeper.Strategy, 0, len(cfg.Strategies))
 	for _, sc := range cfg.Strategies {
 		s := keeper.Strategy{Config: keeper.Config{Name: sc, Executor: sc, Account: accounts[common.HexToAddress(sc)].Hex(), Interval: config.DefaultStrategyInterval}}
-		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient})
+		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base)
 		if err != nil {
 			return nil, err
 		}
@@ -138,7 +150,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 		close: func() { client.Close(); flush() }}, nil
 }
 
-func strategyProviders(deps provider.Deps) ([]keeper.Provider, error) {
+func strategyProviders(deps provider.Deps, base threef.BaseReader) ([]keeper.Provider, error) {
 	var providers []keeper.Provider
 	for _, registration := range []struct {
 		name string
@@ -147,7 +159,7 @@ func strategyProviders(deps provider.Deps) ([]keeper.Provider, error) {
 		{"cowswap", cowswap.NewAutomatic}, {"merkl", merkl.NewAutomatic},
 		{"liquidlane-rfq", liquidlanerfq.NewAutomatic}, {"claims", claims.NewAutomatic},
 		{"Aave capacity", func(d provider.Deps) (keeper.Provider, error) { return aave.New(d.Chain) }},
-		{"3F claims", threef.NewAutomatic},
+		{"3F claims", func(d provider.Deps) (keeper.Provider, error) { return threef.NewAutomaticWithBase(d, base) }},
 	} {
 		p, err := registration.new(deps)
 		if err != nil {
