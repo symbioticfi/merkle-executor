@@ -189,8 +189,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			if !forwarded {
 				batch.To = snap.Executor
 			}
-			calls, leaves, witnesses := batch.validation()
-			err = recipes.ValidatePreparedBatchForSender(ctx, p.Chain, selected, calls, leaves, witnesses, p.Caller, p.Sender, p.MaxGas)
+			err = p.validateExecution(ctx, &batch, selected)
 			if onlyNotReady(err) {
 				batch = ExecutionPlan{Failures: failures}
 				selected = nil
@@ -250,11 +249,10 @@ func (p *Planner) fit(ctx context.Context, batch ExecutionPlan, selected []recip
 		if len(batch.Members) == 1 && (p.Sender == (common.Address{}) || p.Sender == p.Caller) {
 			batch.To = batch.Members[0].Plan.Snapshot.Executor
 		}
-		calls, leaves, witnesses := batch.validation()
 		err := prior
 		prior = nil
 		if err == nil {
-			err = recipes.ValidatePreparedBatchForSender(ctx, p.Chain, selected[:count], calls, leaves, witnesses, p.Caller, p.Sender, p.MaxGas)
+			err = p.validateExecution(ctx, &batch, selected[:count])
 		}
 		if err == nil {
 			return batch, nil
@@ -330,6 +328,43 @@ func (p *Planner) fit(ctx context.Context, batch ExecutionPlan, selected []recip
 		return ExecutionPlan{Failures: batch.Failures}, candidateFailures(batch.Failures)
 	}
 	return ExecutionPlan{}, provider.ErrNotReady
+}
+
+func (p *Planner) validateExecution(ctx context.Context, batch *ExecutionPlan, selected []recipes.PreparedRecipe) error {
+	calls, leaves, witnesses := batch.validation()
+	validate := func(calls []recipes.ExecutorCall) error {
+		return recipes.ValidatePreparedBatchForSender(ctx, p.Chain, selected, calls, leaves, witnesses, p.Caller, p.Sender, p.MaxGas)
+	}
+	var compact []recipes.ExecutorCall
+	for i, member := range batch.Members {
+		outputs := member.Plan.Outputs
+		if len(outputs) != 1 || len(outputs[0]) != 1 || len(outputs[0][0].Actions) != 0 {
+			continue
+		}
+		data, err := recipes.CompactRuntimeBefore(calls[i].Data, outputs[0][0].CompactBefore)
+		if err != nil {
+			return err
+		}
+		if data != nil {
+			if compact == nil {
+				compact = slices.Clone(calls)
+			}
+			compact[i].Data = data
+		}
+	}
+	if compact != nil {
+		err := validate(compact)
+		if err == nil {
+			for i := range compact {
+				batch.Members[i].Plan.Calldata = compact[i].Data
+			}
+			return nil
+		}
+		if !recipes.BatchRejected(err) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return validate(calls)
 }
 
 func (b ExecutionPlan) validation() ([]recipes.ExecutorCall, [][]common.Hash, []map[uint]string) {
