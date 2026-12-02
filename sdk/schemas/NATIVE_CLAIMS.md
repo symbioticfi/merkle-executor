@@ -41,7 +41,7 @@ The following source interfaces establish the supported ABI:
 
 - Mellow's verified Ethereum [RedeemQueue implementation](https://eth.blockscout.com/address/0x000000000c139266BA06170Ed1DeacA6d11903c1?tab=contract)
   supplies `requestsOf(address,uint256,uint256)` and `claim(address,uint32[])`.
-  For proUSDneutr the receiver and one-element array are committed. The keeper
+  For ProETH the receiver and one-element array are committed. The keeper
   supplies a timestamp only when that owned request reports `isClaimable`.
 
 ## Deliberate limits and evidence

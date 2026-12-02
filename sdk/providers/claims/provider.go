@@ -21,7 +21,7 @@ import (
 )
 
 var contractABI = nativeclaims.NewNativeClaims().GetABI()
-var mellowRedeemQueue = common.HexToAddress("0xf56ab6dbafe193f505837c4ba3e9ec605498db64")
+var mellowRedeemQueue = common.HexToAddress("0x0a5c217c91a2dbf4600bb924333a33cd90a27ee4")
 
 const mellowTimestampWord = 100
 
