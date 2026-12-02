@@ -46,3 +46,22 @@ func TestDelegatedMulticallPreservesTargetsOrderAndAtomicMode(t *testing.T) {
 		}
 	}
 }
+
+func TestDelegatedSimulationRequiresValidPlanAndExecutionContext(t *testing.T) {
+	call := ExecutorCall{Executor: testTarget, Data: executorABI.PackExecute(nil, nil, nil, nil)}
+	for _, tc := range []struct {
+		calls  []ExecutorCall
+		block  *big.Int
+		gas    uint64
+		caller common.Address
+	}{
+		{nil, big.NewInt(1), 1, testTarget},
+		{[]ExecutorCall{call}, nil, 1, testTarget},
+		{[]ExecutorCall{call}, big.NewInt(1), 0, testTarget},
+		{[]ExecutorCall{call}, big.NewInt(1), 1, common.Address{}},
+	} {
+		if got, err := SimulateExecutors(t.Context(), nil, tc.caller, tc.calls, tc.block, tc.gas); err == nil || len(got) != 0 {
+			t.Fatal("invalid simulation plan accepted", tc, err)
+		}
+	}
+}

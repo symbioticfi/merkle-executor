@@ -118,9 +118,6 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 		close := flush
 		flush = func() { baseClient.Close(); close() }
 	}
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: config.DefaultHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
 	source, err := permissions.New(cfg.Curator.URL, httpClient, client)
 	if err != nil {
 		return nil, err
@@ -142,25 +139,10 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	strategies := make([]keeper.Strategy, 0, len(cfg.Strategies))
 	for _, sc := range cfg.Strategies {
 		s := keeper.Strategy{Config: keeper.Config{Name: sc, Executor: sc, Account: accounts[common.HexToAddress(sc)].Hex(), Interval: config.DefaultStrategyInterval}}
-		for _, registration := range []struct {
-			name string
-			new  func(provider.Deps) (keeper.Provider, error)
-		}{{"cowswap", cowswap.NewAutomatic}, {"merkl", merkl.NewAutomatic}, {"liquidlane-rfq", liquidlanerfq.NewAutomatic}, {"claims", claims.NewAutomatic}} {
-			p, err := registration.new(provider.Deps{Chain: client, HTTP: httpClient})
-			if err != nil {
-				return nil, errors.Errorf("configure provider %s: %w", registration.name, err)
-			}
-			s.Providers = append(s.Providers, p)
-		}
-		capacity, err := aave.New(client)
+		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base)
 		if err != nil {
-			return nil, errors.Errorf("configure Aave capacity: %w", err)
+			return nil, err
 		}
-		claims, err := threef.NewAutomaticWithBase(provider.Deps{Chain: client}, base)
-		if err != nil {
-			return nil, errors.Errorf("configure 3F claims: %w", err)
-		}
-		s.Providers = append(s.Providers, capacity, claims)
 		strategies = append(strategies, s)
 	}
 	planner := &keeper.Planner{PermissionSource: source, Chain: client, ChainID: chainID, Caller: caller, Sender: sender, MaxGas: cfg.TxManager.MaxGas, Confirmations: config.DefaultConfirmations, RecipeCache: recipes.NewRecipeCache(len(cfg.Strategies), config.DefaultRecipeCacheBytes)}
@@ -168,12 +150,32 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 		close: func() { client.Close(); flush() }}, nil
 }
 
+func strategyProviders(deps provider.Deps, base threef.BaseReader) ([]keeper.Provider, error) {
+	var providers []keeper.Provider
+	for _, registration := range []struct {
+		name string
+		new  func(provider.Deps) (keeper.Provider, error)
+	}{
+		{"cowswap", cowswap.NewAutomatic}, {"merkl", merkl.NewAutomatic},
+		{"liquidlane-rfq", liquidlanerfq.NewAutomatic}, {"claims", claims.NewAutomatic},
+		{"Aave capacity", func(d provider.Deps) (keeper.Provider, error) { return aave.New(d.Chain) }},
+		{"3F claims", func(d provider.Deps) (keeper.Provider, error) { return threef.NewAutomaticWithBase(d, base) }},
+	} {
+		p, err := registration.new(deps)
+		if err != nil {
+			return nil, errors.Errorf("configure provider %s: %w", registration.name, err)
+		}
+		providers = append(providers, p)
+	}
+	return providers, nil
+}
+
 func runBot(ctx context.Context, path string) error {
 	return runBotWithHTTP(ctx, path, nil)
 }
 
 // runBotWithHTTP permits bounded official API fixture transports.
-func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) (err error) {
+func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) error {
 	env, err := openEnvironment(ctx, path, httpClient)
 	if err != nil {
 		return err
@@ -181,21 +183,10 @@ func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) (
 	defer env.close()
 	cfg, strategies, log := env.cfg, env.strategies, env.log
 	metrics := observability.NewMetrics()
-	k, manager, err := newKeeper(env)
+	k, manager, err := newKeeper(env, metrics.Registerer())
 	if err != nil {
 		return err
 	}
-	if manager != nil {
-		manager.Metrics, err = transaction.NewMetrics(prometheus.WrapRegistererWithPrefix("merkle_executor_", metrics.Registerer()))
-		if err != nil {
-			return errors.Errorf("register transaction metrics: %w", err)
-		}
-	}
-	defer func() {
-		if err != nil && k.Pending() {
-			err = errors.Errorf("runtime stopped with pending work; process-local tracking is lost: %w", err)
-		}
-	}()
 	stopSender, err := startTransactionManager(ctx, manager)
 	if err != nil {
 		return err
@@ -211,11 +202,7 @@ func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) (
 		if err != nil {
 			return errors.New("observability listener failed")
 		}
-		go func() {
-			if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				serverErrors <- errors.New("observability server failed")
-			}
-		}()
+		go serveMetrics(server, listener, serverErrors)
 		defer func() {
 			shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
@@ -223,11 +210,26 @@ func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) (
 		}()
 	}
 	log.Info("merkle executor started", "mode", cfg.Mode, "strategies", len(strategies), "chainId", cfg.Chain.ChainID)
+	return pollKeeper(ctx, k, metrics, serverErrors)
+}
+
+func serveMetrics(server *http.Server, listener net.Listener, stopped chan<- error) {
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stopped <- errors.New("observability server failed")
+	}
+}
+
+func pollKeeper(ctx context.Context, k *keeper.Keeper, metrics *observability.Metrics, serverErrors <-chan error) (err error) {
+	defer func() {
+		if err != nil && k.Pending() {
+			err = errors.Errorf("runtime stopped with pending work; process-local tracking is lost: %w", err)
+		}
+	}()
 	for {
 		err := k.Tick(ctx)
 		metrics.Ready(err == nil)
 		if err != nil && ctx.Err() == nil {
-			log.Error(err, "runtime iteration failed", "pending", k.Pending())
+			k.Log.Error(err, "runtime iteration failed", "pending", k.Pending())
 		}
 		if ctx.Err() != nil {
 			return stopped(ctx, k)
@@ -249,7 +251,7 @@ func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) (
 	}
 }
 
-func newKeeper(env *environment) (*keeper.Keeper, *transaction.Manager, error) {
+func newKeeper(env *environment, reg prometheus.Registerer) (*keeper.Keeper, *transaction.Manager, error) {
 	k := &keeper.Keeper{Planner: env.planner, Strategies: env.strategies, Mode: env.cfg.Mode, OperationTimeout: config.DefaultOperationTimeout, Log: env.log}
 	var manager *transaction.Manager
 	if env.cfg.Mode == "send" {
@@ -281,6 +283,10 @@ func newKeeper(env *environment) (*keeper.Keeper, *transaction.Manager, error) {
 		manager, err = transaction.New(env.client, txSigner, env.planner.ChainID, txConfig, env.log)
 		if err != nil {
 			return nil, nil, errors.Errorf("configure transaction manager: %w", err)
+		}
+		manager.Metrics, err = transaction.NewMetrics(prometheus.WrapRegistererWithPrefix("merkle_executor_", reg))
+		if err != nil {
+			return nil, nil, errors.Errorf("register transaction metrics: %w", err)
 		}
 		k.Sender = manager.Sender("merkle-executor")
 	}

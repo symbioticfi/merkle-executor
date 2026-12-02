@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/go-errors/errors"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 	"github.com/symbioticfi/merkle-executor/sdk/permissions"
@@ -55,7 +55,6 @@ const (
 	DefaultRecipeCacheBytes        int64  = 16 << 20
 	DefaultPollInterval                   = 15 * time.Second
 	DefaultOperationTimeout               = 30 * time.Second
-	DefaultHTTPTimeout                    = 15 * time.Second
 	DefaultStrategyInterval               = time.Minute
 	DefaultConfirmations           uint64 = 2
 	DefaultTransactionPollInterval        = 2 * time.Second

@@ -181,3 +181,65 @@ func TestReceiptSweepLeavesTimeForPendingTransaction(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiptConfirmationRechecksCanonicalEvidence(t *testing.T) {
+	for _, mode := range []string{"valid logged execution", "receipt disappeared", "receipt RPC error", "changed status", "changed block", "removed log", "misattributed log", "missing log", "changed witness"} {
+		t.Run(mode, func(t *testing.T) {
+			chain := newPracticalChain()
+			tx := types.NewTx(&types.DynamicFeeTx{ChainID: big.NewInt(1), To: &common.Address{1}})
+			chain.mine(tx, types.ReceiptStatusSuccessful, 1)
+			receipt, err := chain.TransactionReceipt(t.Context(), tx.Hash())
+			if err != nil {
+				t.Fatal(err)
+			}
+			log := &types.Log{TxHash: receipt.TxHash, BlockHash: receipt.BlockHash, BlockNumber: receipt.BlockNumber.Uint64(), Data: []byte{1, 2, 3}}
+			receipt.Logs = []*types.Log{log}
+			backend := &receiptPollingBackend{practicalChain: chain, read: func(context.Context, common.Hash) (*types.Receipt, error) {
+				fresh := *receipt
+				switch mode {
+				case "receipt disappeared":
+					return nil, ethereum.NotFound
+				case "receipt RPC error":
+					return nil, errors.New("receipt endpoint unavailable")
+				case "changed status":
+					fresh.Status = types.ReceiptStatusFailed
+				case "changed block":
+					fresh.BlockHash = common.Hash{99}
+					fresh.Logs = nil
+				case "removed log":
+					log.Removed = true
+				case "misattributed log":
+					log.TxIndex++
+				case "missing log":
+					fresh.Logs = []*types.Log{nil}
+				case "changed witness":
+					chain.orphan(tx.Hash())
+				}
+				return &fresh, nil
+			}}
+			confirmed, err := confirmReceipt(t.Context(), backend, receipt, 1)
+			switch mode {
+			case "valid logged execution":
+				if confirmed == nil || err != nil {
+					t.Fatalf("lost canonical receipt: %v", err)
+				}
+				evidence, err := executionFromReceipt(confirmed, tx.Hash())
+				if err != nil {
+					t.Fatal(err)
+				}
+				log.Data[0] = 99
+				if evidence.Logs[0].Data[0] != 1 {
+					t.Fatal("execution evidence aliases mutable backend log")
+				}
+			case "receipt disappeared", "changed status", "changed block", "changed witness":
+				if err != nil || confirmed != nil {
+					t.Fatalf("reorg should remain pending: receipt=%v err=%v", confirmed, err)
+				}
+			default:
+				if err == nil || confirmed != nil {
+					t.Fatalf("malformed receipt accepted: %+v", confirmed)
+				}
+			}
+		})
+	}
+}

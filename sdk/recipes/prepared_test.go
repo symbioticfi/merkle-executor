@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math/big"
+	"slices"
 	"testing"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -199,12 +200,25 @@ func (r *preparedReader) HeaderByNumber(ctx context.Context, block *big.Int) (*t
 	return r.members[0].HeaderByNumber(ctx, block)
 }
 func (r *preparedReader) FilterLogs(ctx context.Context, query ethereum.FilterQuery) ([]types.Log, error) {
-	for _, member := range r.members {
-		if query.Addresses[0] == member.executor {
-			return member.FilterLogs(ctx, query)
-		}
+	// A single address-list filter returns every matching executor's events.
+	if len(query.Addresses) == 0 {
+		return nil, errors.New("missing log executor")
 	}
-	panic("unknown log executor")
+	var logs []types.Log
+	one := query
+	for _, address := range query.Addresses {
+		i := slices.IndexFunc(r.members, func(m *fakeReader) bool { return m.executor == address })
+		if i < 0 {
+			return nil, errors.New("unknown log executor")
+		}
+		one.Addresses = []common.Address{address}
+		result, err := r.members[i].FilterLogs(ctx, one)
+		if err != nil {
+			return nil, err
+		}
+		logs = append(logs, result...)
+	}
+	return logs, nil
 }
 func (r *preparedReader) CallContract(ctx context.Context, call ethereum.CallMsg, block *big.Int) ([]byte, error) {
 	for _, member := range r.members {
@@ -261,13 +275,102 @@ func TestDiscoverBatchSharesHeadAndRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.heads != 1 || len(r.groups) != 2 || len(r.groups[0]) != 13 || len(r.groups[1]) != 3 {
+	if r.heads != 1 || len(r.groups) != 2 || len(r.groups[0]) != 13 || len(r.groups[1]) != 1 || !slices.Equal(r.groups[1][0].Filter.Addresses, executors) {
 		t.Fatalf("heads=%d groups=%v", r.heads, r.groups)
 	}
 	for i, member := range prepared {
 		if member.Snapshot.Executor != executors[i] || member.Snapshot.BlockHash != prepared[0].Snapshot.BlockHash {
 			t.Fatal("batch lost order or common pin")
 		}
+	}
+}
+
+// Expose the single-read ingress to exercise the same address-list query used
+// by the batched backend, including a response that violates the filter scope.
+type eventFilterReader struct {
+	Reader
+	filter func(context.Context, ethereum.FilterQuery) ([]types.Log, error)
+}
+
+func (r eventFilterReader) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+	return r.filter(ctx, q)
+}
+
+func TestDiscoverCandidatesAuthenticatesEachGroupedEvent(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		failed []int
+	}{
+		{"shuffled", nil}, {"removed", []int{0}}, {"missing", []int{0}},
+		{"other group's address", []int{0, 1}}, {"filter error", []int{0, 1}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			r, executors, accounts := preparedFixture(t, 3)
+			third := r.members[2]
+			third.recipeBlock = 10
+			third.logs[0].BlockNumber = 10
+			third.logs[0].BlockHash = third.headers[10].Hash()
+			calls := 0
+			reader := eventFilterReader{r, func(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+				calls++
+				logs, err := r.FilterLogs(ctx, q)
+				if calls == 2 {
+					if !slices.Equal(q.Addresses, executors[2:]) {
+						t.Fatalf("second block filter %v", q.Addresses)
+					}
+					return logs, err
+				}
+				if !slices.Equal(q.Addresses, executors[:2]) || err != nil {
+					t.Fatalf("first block filter %v: %v", q.Addresses, err)
+				}
+				switch tc.mode {
+				case "shuffled":
+					slices.Reverse(logs)
+				case "removed":
+					logs[0].Removed = true
+				case "missing":
+					logs = logs[1:]
+				case "other group's address":
+					logs = append(logs, third.logs[0])
+				case "filter error":
+					return nil, errors.New("events unavailable")
+				}
+				return logs, nil
+			}}
+			results, err := DiscoverCandidates(t.Context(), reader, executors, accounts, r.members[0].caller, PreparationOptions{})
+			if err != nil || calls != 2 || len(results) != 3 {
+				t.Fatalf("results=%d calls=%d err=%v", len(results), calls, err)
+			}
+			for i, result := range results {
+				if (result.Err != nil) != slices.Contains(tc.failed, i) || result.Prepared.Snapshot.Executor != executors[i] {
+					t.Fatalf("executor %d: %+v", i, result)
+				}
+			}
+		})
+	}
+}
+
+func TestDiscoverCandidatesCoalescesMissingAndStaleCacheEvidence(t *testing.T) {
+	r, executors, accounts := preparedFixture(t, 3)
+	options := PreparationOptions{ChainID: big.NewInt(1), Cache: NewRecipeCache(3, 1<<20)}
+	for i, m := range r.members[:2] {
+		recipe, err := recipeFromLogs(Snapshot{Executor: m.executor, RecipeBlock: m.recipeBlock, RecipeHash: m.recipeHash}, m.logs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			recipe.Steps = nil // stored bytes no longer agree with the commitment
+		}
+		options.Cache.put(&recipeEvidence{key: evidenceKey{"1", m.executor}, hash: m.recipeHash, block: m.recipeBlock, recipe: recipe})
+	}
+	if _, err := DiscoverBatch(t.Context(), r, executors, accounts, r.members[0].caller, options); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.groups) != 2 || len(r.groups[1]) != 1 || !slices.Equal(r.groups[1][0].Filter.Addresses, executors[1:]) {
+		t.Fatalf("unexpected evidence groups: %v", r.groups)
+	}
+	if options.Cache.load(evidenceKey{"1", executors[1]}) != nil {
+		t.Fatal("stale cache entry survived or provisional evidence was published")
 	}
 }
 
@@ -311,12 +414,17 @@ func TestDiscoverCandidatesIsolatesInvalidMembersAtSharedPin(t *testing.T) {
 }
 
 func TestDiscoverBatchChunksLargeGroupsAndRejectsInvalidIdentity(t *testing.T) {
-	r, executors, accounts := preparedFixture(t, 70)
+	r, executors, accounts := preparedFixture(t, protocolio.MaxReadBatch+1)
 	if _, err := DiscoverBatch(t.Context(), r, executors, accounts, r.members[0].caller, PreparationOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if r.heads != 1 || len(r.groups) != 3 || len(r.groups[0]) != protocolio.MaxReadBatch {
+	if r.heads != 1 || len(r.groups) != 6 || len(r.groups[0]) != protocolio.MaxReadBatch {
 		t.Fatalf("large discovery heads=%d groups=%d", r.heads, len(r.groups))
+	}
+	events := r.groups[len(r.groups)-1]
+	if len(events) != 2 || !slices.Equal(events[0].Filter.Addresses, executors[:protocolio.MaxReadBatch]) ||
+		!slices.Equal(events[1].Filter.Addresses, executors[protocolio.MaxReadBatch:]) {
+		t.Fatal("address lists must be complete and bounded")
 	}
 	for _, group := range r.groups {
 		if len(group) > protocolio.MaxReadBatch {

@@ -20,6 +20,8 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
 
+var errUnsupportedEntitlement = errors.New("issuer does not support the asynchronous claim entitlement")
+
 var contractABI = nativeclaims.NewNativeClaims().GetABI()
 
 type Provider struct{ chain provider.Reader }
@@ -122,7 +124,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	}
 	ids, ready, err := p.ready(ctx, s, c)
 	if err != nil {
-		if (c.method == "deposit" || c.method == "mint" || c.method == "withdraw" || c.method == "redeem") && isRevert(err) {
+		if errors.Is(err, errUnsupportedEntitlement) {
 			return []provider.Output{{}}, nil
 		}
 		return nil, err
@@ -221,6 +223,10 @@ func (p *Provider) ready(ctx context.Context, s provider.Snapshot, c candidate) 
 		}
 		amount, err := p.number(ctx, s, c.Target, entitlement, new(big.Int), s.Account)
 		if err != nil {
+			// Synchronous vaults share these action selectors and lack the entitlement getter.
+			if isRevert(err) {
+				return nil, false, errUnsupportedEntitlement
+			}
 			return nil, false, err
 		}
 		for _, arg := range c.args[1:] {

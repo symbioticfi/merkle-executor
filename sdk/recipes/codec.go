@@ -1,6 +1,7 @@
 package recipes
 
 import (
+	"bytes"
 	"maps"
 	"math/big"
 	"slices"
@@ -25,7 +26,6 @@ var readArgs = Arguments("uint256")
 var binaryArgs = Arguments("uint256", "uint256")
 var mulDivArgs = Arguments("uint256", "uint256", "uint256")
 var permissionArgs = Arguments("bytes", "bytes32[]")
-var leafArgs = Arguments("address", "bytes1", "bytes32", "bytes32")
 
 // Arguments builds an ABI argument list from fixed, internally reviewed type names.
 func Arguments(types ...string) abi.Arguments {
@@ -61,32 +61,63 @@ func DecodeRecipe(encoded []byte) (Recipe, error) {
 }
 
 func HashLeaf(leaf Leaf) (common.Hash, error) {
+	hash, _, err := hashLeaf(leaf, nil)
+	return hash, err
+}
+
+func hashLeaf(leaf Leaf, previous *permissionCheck) (common.Hash, common.Hash, error) {
 	if leaf.Value == nil || leaf.Value.Sign() < 0 || leaf.Value.BitLen() > 96 {
-		return common.Hash{}, errors.New("leaf value must fit uint96")
+		return common.Hash{}, common.Hash{}, errors.New("leaf value must fit uint96")
 	}
 	if len(leaf.Data) != len(leaf.DataMask) {
-		return common.Hash{}, errors.New("leaf calldata and mask lengths differ")
+		return common.Hash{}, common.Hash{}, errors.New("leaf calldata and mask lengths differ")
 	}
-	masked := make([]byte, len(leaf.Data))
+	masked := leaf.Data
 	for i, b := range leaf.Data {
-		masked[i] = b & ^leaf.DataMask[i]
+		if b&leaf.DataMask[i] != 0 {
+			masked = slices.Clone(leaf.Data)
+			for j := i; j < len(masked); j++ {
+				masked[j] &^= leaf.DataMask[j]
+			}
+			break
+		}
 	}
-	var value [1]byte
+	// abi.encode(address,bytes1,bytes32,bytes32) is exactly four words.
+	var preimage [128]byte
+	copy(preimage[12:32], leaf.Target[:])
 	if leaf.Value.Sign() != 0 {
-		value[0] = 0xff
+		preimage[32] = 0xff
 	}
-	encoded, err := leafArgs.Pack(leaf.Target, value, crypto.Keccak256Hash(leaf.DataMask), crypto.Keccak256Hash(masked))
-	if err != nil {
-		return common.Hash{}, errors.Errorf("encode leaf: %w", err)
+	var maskHash common.Hash
+	if previous != nil && previous.leaf != nil && bytes.Equal(previous.leaf.DataMask, leaf.DataMask) {
+		maskHash = previous.maskHash
+	} else {
+		maskHash = permissionDigest(leaf.DataMask)
 	}
-	return crypto.Keccak256Hash(crypto.Keccak256(encoded)), nil
+	dataHash := permissionDigest(masked)
+	copy(preimage[64:96], maskHash[:])
+	copy(preimage[96:], dataHash[:])
+	inner := permissionDigest(preimage[:])
+	return permissionDigest(inner[:]), maskHash, nil
+}
+
+// Short Merkle preimages use a stack-local Keccak state. In particular, proof
+// verification does not allocate a hasher or an output slice at each level.
+func permissionDigest(data []byte) (digest common.Hash) {
+	state := crypto.NewKeccakState()
+	state.Write(data)
+	state.Read(digest[:])
+	return digest
 }
 
 func hashPair(a, b common.Hash) common.Hash {
 	if a.Cmp(b) > 0 {
 		a, b = b, a
 	}
-	return crypto.Keccak256Hash(a[:], b[:])
+	var pair [64]byte
+	copy(pair[:32], a[:])
+	copy(pair[32:], b[:])
+	return permissionDigest(pair[:])
 }
 
 // Proof verifies the sorted-pair OpenZeppelin proof used by MerkleAccount.
@@ -106,6 +137,15 @@ func Inspect(recipe Recipe) (Inspection, error) {
 
 func inspect(recipe Recipe, skipped map[uint]bool) (Inspection, []uint, error) {
 	var result Inspection
+	var slots int
+	for _, step := range recipe.Steps {
+		if len(step) > 0 && (step[0] == Manage || step[0] == Approve) {
+			slots++
+		}
+	}
+	if slots > 0 {
+		result.Slots = make([]RuntimeSlot, 0, slots)
+	}
 	inputs := make(map[uint]struct{})
 	requiredInputs := make(map[uint]struct{})
 	for index, step := range recipe.Steps {
@@ -126,22 +166,12 @@ func inspect(recipe Recipe, skipped map[uint]bool) (Inspection, []uint, error) {
 		}
 		switch operation {
 		case Read:
-			var decoded []any
-			decoded, err = readArgs.Unpack(data)
-			if err != nil {
-				break
-			}
-			queryIndex := decoded[0].(*big.Int)
-			if !queryIndex.IsUint64() || queryIndex.Uint64() >= uint64(len(recipe.Queries)) {
+			query, ok := wordIndex(data, len(recipe.Queries)-1)
+			if !ok {
 				err = errors.New("query index out of bounds")
 				break
 			}
-			decoded, err = queryArgs.Unpack(recipe.Queries[queryIndex.Uint64()])
-			if err != nil {
-				break
-			}
-			bindings := decodeBindings(decoded[2].([]*big.Int))
-			err = validateBindings(bindings, len(decoded[1].([]byte)), validate)
+			err = inspectCallBindings(recipe.Queries[query], 4, validate)
 		case Add, Sub, SaturatingSub, Min, Max, MulDiv, Equal, LessOrEqual:
 			args := binaryArgs
 			if operation == MulDiv {
@@ -158,18 +188,7 @@ func inspect(recipe Recipe, skipped map[uint]bool) (Inspection, []uint, error) {
 				}
 			}
 		case Manage:
-			var decoded []any
-			decoded, err = manageArgs.Unpack(data)
-			if err != nil {
-				break
-			}
-			slot.Gate = decodeValue(decoded[0].(*big.Int))
-			slot.Leaves = hashes(decoded[1].([][32]byte))
-			for _, bindings := range decoded[2].([][]*big.Int) {
-				slot.Bindings = append(slot.Bindings, decodeBindings(bindings))
-			}
-			if len(slot.Leaves) != len(slot.Bindings) {
-				err = errors.New("managed leaf/binding counts differ")
+			if err = decodeManageSlot(data, &slot); err != nil {
 				break
 			}
 			if err = validate(slot.Gate); err != nil {
@@ -200,13 +219,7 @@ func inspect(recipe Recipe, skipped map[uint]bool) (Inspection, []uint, error) {
 			err = validate(slot.Amount)
 			result.Slots = append(result.Slots, slot)
 		case Call:
-			var decoded []any
-			decoded, err = callArgs.Unpack(data)
-			if err != nil {
-				break
-			}
-			bindings := decodeBindings(decoded[2].([]*big.Int))
-			err = validateBindings(bindings, len(decoded[1].([]byte)), validate)
+			err = inspectCallBindings(data, 3, validate)
 		default:
 			err = errors.Errorf("unknown operation %d", operation)
 		}
@@ -219,12 +232,18 @@ func inspect(recipe Recipe, skipped map[uint]bool) (Inspection, []uint, error) {
 }
 
 func sortedInputs(inputs map[uint]struct{}) []uint {
+	if len(inputs) == 0 {
+		return nil
+	}
 	return slices.Sorted(maps.Keys(inputs))
 }
 
 // Operands decodes every Value one instruction reads, in ABI order: binding values
 // for Read and Call, the gate then bindings for Manage, and the amount for Approve.
 func Operands(recipe Recipe, index uint) ([]Value, error) {
+	if index >= uint(len(recipe.Steps)) || len(recipe.Steps[index]) == 0 {
+		return nil, errors.Errorf("missing instruction at step %d", index)
+	}
 	step := recipe.Steps[index]
 	var words []*big.Int
 	switch step[0] {
@@ -289,15 +308,7 @@ func Operands(recipe Recipe, index uint) ([]Value, error) {
 func decodeValue(word *big.Int) Value {
 	var encoded [32]byte
 	word.FillBytes(encoded[:])
-	return Value{Source: encoded[4], Value: new(big.Int).SetBytes(encoded[5:])}
-}
-
-func decodeBindings(words []*big.Int) []Binding {
-	bindings := make([]Binding, len(words))
-	for i, word := range words {
-		bindings[i] = Binding{Offset: uint32(new(big.Int).Rsh(word, 224).Uint64()), Value: decodeValue(word)}
-	}
-	return bindings
+	return valueFromWord(encoded[:])
 }
 
 func validateValue(value Value, index int, steps [][]byte, inputs map[uint]struct{}) error {
@@ -334,14 +345,6 @@ func validateBindings(bindings []Binding, dataLength int, validate func(Value) e
 		}
 	}
 	return nil
-}
-
-func hashes(raw [][32]byte) []common.Hash {
-	result := make([]common.Hash, len(raw))
-	for i, h := range raw {
-		result[i] = h
-	}
-	return result
 }
 
 func rawHashes(raw []common.Hash) [][32]byte {

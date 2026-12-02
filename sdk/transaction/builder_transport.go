@@ -253,9 +253,13 @@ func (r *BundleRouter) post(ctx context.Context, endpoint, auth string, body []b
 	defer resp.Body.Close()
 	reply := builderReply{status: resp.StatusCode}
 	// Read through EOF for keep-alives without buffering an unbounded response.
-	response, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err == nil && json.Unmarshal(response, &reply.rpc) != nil {
-		reply.rpc = builderResponse{}
+	const limit = 64 << 10
+	response, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && len(response) <= limit {
+		var rpc builderResponse
+		if json.Unmarshal(response, &rpc) == nil {
+			reply.rpc = rpc
+		}
 	}
 	if value := resp.Header.Get("Retry-After"); value != "" {
 		switch seconds, err := strconv.ParseInt(value, 10, 32); {
@@ -269,10 +273,10 @@ func (r *BundleRouter) post(ctx context.Context, endpoint, auth string, body []b
 }
 
 func (r builderReply) acknowledged(nullACK bool) bool {
-	if r.status != http.StatusOK || r.rpc.Error != nil {
+	if r.status != http.StatusOK || r.rpc.Error != nil || !bytes.Equal(r.rpc.ID, []byte("1")) {
 		return false
 	}
-	if nullACK && bytes.Equal(r.rpc.ID, []byte("1")) && bytes.Equal(r.rpc.Result, []byte("null")) {
+	if nullACK && bytes.Equal(r.rpc.Result, []byte("null")) {
 		return true
 	}
 	var hash common.Hash

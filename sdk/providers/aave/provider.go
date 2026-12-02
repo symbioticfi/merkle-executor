@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"encoding/binary"
 	"encoding/json"
 	"math/big"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -19,6 +21,18 @@ import (
 
 //go:embed lens/AaveBorrowProbe.json
 var artifactJSON []byte
+
+// Decode the embedded probe on first use. The immutable string gives each
+// host reader its own override bytes when preparing a probe call.
+var probeRuntime = sync.OnceValues(func() (string, error) { return decodeProbeRuntime(artifactJSON) })
+
+func decodeProbeRuntime(raw []byte) (string, error) {
+	var artifact struct{ Runtime hexutil.Bytes }
+	if json.Unmarshal(raw, &artifact) != nil || len(artifact.Runtime) == 0 {
+		return "", errors.New("invalid Aave capacity artifact")
+	}
+	return string(artifact.Runtime), nil
+}
 
 type Provider struct{ reader provider.Reader }
 type borrow struct {
@@ -57,16 +71,16 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	if s.BlockNumber == nil || !s.BlockNumber.IsUint64() {
 		return nil, errors.New("Aave capacity requires pinned block")
 	}
-	var artifact struct{ Runtime hexutil.Bytes }
-	if json.Unmarshal(artifactJSON, &artifact) != nil || len(artifact.Runtime) == 0 {
-		return nil, errors.New("invalid Aave capacity artifact")
+	code, err := probeRuntime()
+	if err != nil {
+		return nil, err
 	}
 	args, err := capacityArgs.Pack(b.Pool, b.Asset, s.Account, b.Floor)
 	if err != nil {
 		return nil, err
 	}
 	query := append(selector("maxBorrow(address,address,address,uint256)"), args...)
-	raw, witness, err := recipes.ProbePrefix(ctx, p.reader, recipes.Snapshot{BlockNumber: s.BlockNumber.Uint64(), Executor: s.Executor, Account: s.Account, Caller: s.Caller, Sender: s.Sender}, r, b.Before, recipes.PrefixRuntime{Tree: t}, artifact.Runtime, query)
+	raw, witness, err := recipes.ProbePrefix(ctx, p.reader, recipes.Snapshot{BlockNumber: s.BlockNumber.Uint64(), Executor: s.Executor, Account: s.Account, Caller: s.Caller, Sender: s.Sender}, r, b.Before, recipes.PrefixRuntime{Tree: t}, []byte(code), query)
 	if err != nil {
 		return nil, err
 	}
@@ -83,12 +97,17 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 		return nil, err
 	}
 	var found *borrow
-	var allowed map[uint]bool
-	membership := map[uint]bool{}
+	var allowed capacityNodes
 	for _, action := range actions {
+		if !bytes.HasPrefix(action.Leaf.Data, borrowSelector) {
+			continue
+		}
+		// Verify exactly this borrow's Min dependencies once. Nodes from other
+		// actions must not authorize additional consumers of the capacity input.
+		var nodes capacityNodes
 		candidate := false
 		for _, binding := range action.Bindings {
-			has, e := capacityChain(r, binding.Value, membership)
+			has, e := capacityChain(r, binding.Value, &nodes)
 			if e != nil {
 				return nil, e
 			}
@@ -97,23 +116,9 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 		if !candidate {
 			continue
 		}
-		b, amount, matched, err := nativeBorrow(s, r, action)
+		b, err := nativeBorrow(s, r, action)
 		if err != nil {
 			return nil, err
-		}
-		if !matched {
-			continue
-		}
-		if amount.Source != recipes.Result {
-			return nil, errors.New("Aave borrow amount must be a capacity-capped result")
-		}
-		nodes := map[uint]bool{}
-		has, err := capacityChain(r, amount, nodes)
-		if err != nil {
-			return nil, err
-		}
-		if !has {
-			continue
 		}
 		if found != nil {
 			return nil, errors.New("multiple Aave capacity groups are unsupported")
@@ -134,7 +139,7 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 		}
 		for _, v := range operands {
 			if v.Source == recipes.Input && v.Value.Sign() == 0 {
-				if step[0] != recipes.Min || !allowed[uint(i)] {
+				if step[0] != recipes.Min || allowed.get(uint(i)) != usesCapacity {
 					return nil, errors.New("Aave capacity input must only feed its borrow Min chain")
 				}
 				uses++
@@ -159,51 +164,102 @@ func derive(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (*borrow, er
 	return found, nil
 }
 
-func capacityChain(r recipes.Recipe, v recipes.Value, nodes map[uint]bool) (bool, error) {
-	if v.Source == recipes.Input {
-		if v.Value.Sign() != 0 {
-			return false, nil
+type membership uint8
+
+const (
+	unvisited membership = iota
+	independent
+	usesCapacity
+)
+
+// Short recipes use one stack-resident byte per step. Sparse references to
+// larger step indices only allocate entries for Min nodes actually reached.
+type capacityNodes struct {
+	first [64]membership
+	rest  map[uint]membership
+}
+
+func (n *capacityNodes) get(index uint) membership {
+	if index < uint(len(n.first)) {
+		return n.first[index]
+	}
+	return n.rest[index]
+}
+
+func (n *capacityNodes) set(index uint, value membership) {
+	if index < uint(len(n.first)) {
+		n.first[index] = value
+		return
+	}
+	if n.rest == nil {
+		n.rest = make(map[uint]membership)
+	}
+	n.rest[index] = value
+}
+
+func capacityChain(r recipes.Recipe, v recipes.Value, nodes *capacityNodes) (bool, error) {
+	switch v.Source {
+	case recipes.Input:
+		return v.Value.Sign() == 0, nil
+	case recipes.Result:
+		if !v.Value.IsUint64() || v.Value.Uint64() >= uint64(len(r.Steps)) {
+			return false, errors.New("invalid Aave amount result")
 		}
-		return true, nil
-	}
-	if v.Source != recipes.Result {
+		return minUsesCapacity(r, uint(v.Value.Uint64()), nodes)
+	default:
 		return false, nil
 	}
-	i := uint(v.Value.Uint64())
-	if i >= uint(len(r.Steps)) {
-		return false, errors.New("invalid Aave amount result")
+}
+
+// ManagedActions authenticates the recipe before this walk. Only Min is a valid
+// link in the cap chain. Its two uint256 operands are static ABI words; the
+// executor reads the source at byte 4 and the uint216 operand from bytes 5..31.
+func minUsesCapacity(r recipes.Recipe, index uint, nodes *capacityNodes) (bool, error) {
+	if known := nodes.get(index); known != unvisited {
+		return known == usesCapacity, nil
 	}
-	if has, visited := nodes[i]; visited {
-		return has, nil
+	step := r.Steps[index]
+	if len(step) == 0 {
+		return false, errors.New("empty Aave amount step")
 	}
-	if r.Steps[i][0] != recipes.Min {
+	if step[0] != recipes.Min {
 		return false, nil
 	}
-	operands, err := recipes.Operands(r, i)
-	if err != nil {
-		return false, err
+	if len(step) < 65 {
+		return false, errors.New("invalid Aave Min operands")
 	}
-	a, err := capacityChain(r, operands[0], nodes)
-	if err != nil {
-		return false, err
+	var has bool
+	for _, offset := range [...]int{1, 33} {
+		word := step[offset : offset+32]
+		switch word[4] {
+		case recipes.Input:
+			has = has || [27]byte(word[5:]) == [27]byte{}
+		case recipes.Result:
+			previous := binary.BigEndian.Uint64(word[24:])
+			if [19]byte(word[5:24]) != [19]byte{} || previous >= uint64(index) {
+				return false, errors.New("invalid Aave amount result")
+			}
+			depends, err := minUsesCapacity(r, uint(previous), nodes)
+			if err != nil {
+				return false, err
+			}
+			has = has || depends
+		}
 	}
-	b, err := capacityChain(r, operands[1], nodes)
-	if err != nil {
-		return false, err
+	value := independent
+	if has {
+		value = usesCapacity
 	}
-	nodes[i] = a || b
-	return nodes[i], nil
+	nodes.set(index, value)
+	return has, nil
 }
 
 // Native permissions pin the pool and every argument except the amount. The
 // outer recipe must check this account's native health immediately after borrowing.
-func nativeBorrow(s provider.Snapshot, r recipes.Recipe, a recipes.ManagedAction) (*borrow, recipes.Value, bool, error) {
+func nativeBorrow(s provider.Snapshot, r recipes.Recipe, a recipes.ManagedAction) (*borrow, error) {
 	d := a.Leaf.Data
-	if len(d) < 4 || !bytes.Equal(d[:4], selector("borrow(address,uint256,uint256,uint16,address)")) {
-		return nil, recipes.Value{}, false, nil
-	}
-	fail := func() (*borrow, recipes.Value, bool, error) {
-		return nil, recipes.Value{}, true, errors.New("Aave native borrow requires pinned identity and post-borrow health floor")
+	fail := func() (*borrow, error) {
+		return nil, errors.New("Aave native borrow requires pinned identity and post-borrow health floor")
 	}
 	if a.Leaf.Target == (common.Address{}) || a.Leaf.Value == nil || a.Leaf.Value.Sign() != 0 || len(d) != 164 || len(a.Slot.Leaves) != 1 || len(a.Bindings) != 1 || a.Bindings[0].Offset != 36 || a.Pinned(0, 36) != nil || a.Pinned(68, len(d)-68) != nil {
 		return fail()
@@ -252,15 +308,19 @@ func nativeBorrow(s provider.Snapshot, r recipes.Recipe, a recipes.ManagedAction
 	if floor == nil {
 		return fail()
 	}
-	return &borrow{Pool: a.Leaf.Target, Asset: args[0].(common.Address), Floor: floor, Step: a.Step}, a.Bindings[0].Value, true, nil
+	if a.Bindings[0].Value.Source != recipes.Result {
+		return nil, errors.New("Aave borrow amount must be a capacity-capped result")
+	}
+	return &borrow{Pool: a.Leaf.Target, Asset: args[0].(common.Address), Floor: floor, Step: a.Step}, nil
 }
 
 func selector(s string) []byte { return crypto.Keccak256([]byte(s))[:4] }
 
 var (
-	queryArgs    = recipes.Arguments("address", "bytes", "uint256[]", "uint256")
-	borrowArgs   = recipes.Arguments("address", "uint256", "uint256", "uint16", "address")
-	accountArgs  = recipes.Arguments("address")
-	capacityArgs = recipes.Arguments("address", "address", "address", "uint256")
-	uintArgs     = recipes.Arguments("uint256")
+	borrowSelector = selector("borrow(address,uint256,uint256,uint16,address)")
+	queryArgs      = recipes.Arguments("address", "bytes", "uint256[]", "uint256")
+	borrowArgs     = recipes.Arguments("address", "uint256", "uint256", "uint16", "address")
+	accountArgs    = recipes.Arguments("address")
+	capacityArgs   = recipes.Arguments("address", "address", "address", "uint256")
+	uintArgs       = recipes.Arguments("uint256")
 )

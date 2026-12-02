@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.38;
+pragma solidity 0.8.39;
 
 interface IFixtureAaveToken {
     function mint(address owner, uint256 amount) external;

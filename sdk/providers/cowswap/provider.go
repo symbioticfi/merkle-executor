@@ -373,9 +373,9 @@ func (p *Provider) advance(ctx context.Context, s provider.Snapshot, d prepared)
 	}
 	returned, code, postErr := p.client.Post(ctx, postOrder)
 	if postErr != nil {
-		// A timeout, duplicate response or gateway error can hide acceptance. Keep the exact UID
-		// and reconcile GET before any later repost; the same task retains the exact order.
-		if code == 0 || code == http.StatusConflict || code >= 500 {
+		// Even a successful POST can lose its response body after the order is accepted.
+		// Reconcile the prepared UID on the next tick before any repost.
+		if code == 0 || (code >= 200 && code < 300) || code == http.StatusConflict || code >= 500 {
 			return progress(d, "post-uncertain", false), nil
 		}
 		return progress(d, "post-rejected", false), postErr

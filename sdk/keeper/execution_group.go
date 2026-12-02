@@ -7,7 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-errors/errors"
-	"github.com/symbioticfi/merkle-executor/sdk/provider"
+
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
 )
 
@@ -48,7 +48,7 @@ func (k *Keeper) submitGroup(ctx context.Context, sender transaction.ExecutionGr
 		next, err := k.Planner.PrepareExecution(prepare, remaining)
 		maps.Copy(report.Failures, next.Failures)
 		if err != nil {
-			if prepare.Err() == nil && !errors.Is(err, provider.ErrNotReady) {
+			if prepare.Err() == nil && !onlyNotReady(err) {
 				planningErr = err
 			}
 			break
@@ -107,7 +107,10 @@ func (k *Keeper) pollGroup(ctx context.Context, visited map[string]bool) []error
 			if !done {
 				remaining = append(remaining, owned)
 			}
-		} else if owned.ticket.Busy() || owned.ticket.Signed() {
+		} else if owned.ticket.Busy() || (owned.ticket.Signed() && !errors.Is(err, transaction.ErrBundleExpired) && !errors.Is(err, transaction.ErrNonceConsumed)) {
+			// Keep a signed ticket through ambiguous polls. A closed ticket can
+			// release its owner when expiry or a confirmed competing nonce proves
+			// this request can no longer land.
 			remaining = append(remaining, owned)
 		}
 		if err != nil && !errors.Is(err, transaction.ErrBusy) {

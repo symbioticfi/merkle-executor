@@ -35,8 +35,11 @@ SDK direct data RPC reads (`From=snapshot.Account`), arbitrary ERC1271 signature
 ## Attempt-wide preparation
 
 `recipes.DiscoverBatch` opens one block for all executors, groups metadata and
-deduplicates account roots. Cold event logs share the
-event-evidence stage; RAM cache hits omit log discovery.
+deduplicates account roots. Cold `SetRecipe` reads share one address-list filter for up to 256 executors
+per recipe block. The SDK checks the filter's address scope, then authenticates
+each executor's events against its own commitment. A failed filter affects its
+members; other filters still return independent candidate results. RAM cache hits
+omit log discovery.
 Only final admission publishes new cache entries.
 
 `ValidatePreparedBatch` rereads selected executor metadata at one fresh block,

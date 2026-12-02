@@ -12,11 +12,14 @@ import (
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/go-errors/errors"
 	binding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
+	multicall "github.com/symbioticfi/merkle-executor/sdk/bindings/multicall3"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 	wire "github.com/symbioticfi/merkle-executor/sdk/protocoltypes"
 	"github.com/symbioticfi/merkle-executor/sdk/provider"
+	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
 
 type reader func(context.Context, ethereum.CallMsg, *big.Int) ([]byte, error)
@@ -195,5 +198,201 @@ func TestPrepareIdlesOnlyAfterValidEmptyWork(t *testing.T) {
 				t.Fatal("empty rewards performed unnecessary claim reads")
 			}
 		})
+	}
+}
+
+func TestDirectClaimConfigurationBounds(t *testing.T) {
+	chain := reader(func(context.Context, ethereum.CallMsg, *big.Int) ([]byte, error) {
+		t.Fatal("unexpected chain access")
+		return nil, nil
+	})
+	base := func() Config {
+		return Config{HTTP: protocolio.HTTPConfig{URL: "https://merkl.invalid"}, Multicall3: addr(2).Hex(), Distributor: addr(3).Hex(), Tokens: []string{addr(4).Hex(), addr(5).Hex()}, ProofCapacities: []int{1, 1}, ClaimableInputs: []uint{0, 1}, CalldataBytes: 452, Action: "2:0"}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"action", func(c *Config) { c.Action = "x" }},
+		{"capacity count", func(c *Config) { c.ProofCapacities = nil }},
+		{"payload", func(c *Config) { c.CalldataBytes = 131073 }},
+		{"input count", func(c *Config) { c.ClaimableInputs = []uint{0} }},
+		{"large input", func(c *Config) { c.ClaimableInputs[0] = 4096 }},
+		{"duplicate input", func(c *Config) { c.ClaimableInputs[0] = 1 }},
+		{"distributor", func(c *Config) { c.Distributor = "" }},
+		{"token address", func(c *Config) { c.Tokens[1] = "0x2" }},
+		{"duplicate token", func(c *Config) { c.Tokens[1] = c.Tokens[0] }},
+		{"proof length", func(c *Config) { c.ProofCapacities[0] = 65 }},
+		{"HTTP endpoint", func(c *Config) { c.HTTP.URL = "file:///bad" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.change(&c)
+			if _, err := New(c, provider.Deps{Chain: chain}); err == nil {
+				t.Fatal("invalid provider configured")
+			}
+		})
+	}
+	if _, err := New(base(), provider.Deps{}); err == nil {
+		t.Fatal("accepted missing chain")
+	}
+	if _, err := NewAutomatic(provider.Deps{}); err == nil {
+		t.Fatal("accepted missing automatic chain")
+	}
+	p, err := New(base(), provider.Deps{Chain: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []provider.Snapshot{{}, {ChainID: new(big.Int).Lsh(big.NewInt(1), 65), BlockNumber: big.NewInt(1), Account: addr(1)}} {
+		if _, err := p.Prepare(t.Context(), s); err == nil {
+			t.Fatal("accepted invalid snapshot")
+		}
+	}
+}
+
+func TestRewardIndexRejectsAmbiguousOrMalformedRows(t *testing.T) {
+	valid := wire.MerklEntry{Chain: wire.MerklChain{ID: 1}, Rewards: []wire.MerklReward{}}
+	other := valid
+	other.Chain.ID = 2
+	if set, err := indexRewards([]wire.MerklEntry{other, valid}, 1); err != nil || len(set.rows) != 0 {
+		t.Fatal(set, err)
+	}
+	if _, err := indexRewards([]wire.MerklEntry{valid, other, valid}, 1); err == nil {
+		t.Fatal("accepted ambiguous chain entries")
+	}
+	valid.Rewards = []wire.MerklReward{{Token: wire.MerklToken{Address: "0x1"}}}
+	if _, err := indexRewards([]wire.MerklEntry{valid}, 1); err == nil {
+		t.Fatal("accepted malformed token address")
+	}
+}
+
+func TestClaimRejectsInvalidCumulativeState(t *testing.T) {
+	token, user := addr(1), addr(2)
+	p := Provider{tokens: []common.Address{token}, cfg: Config{ProofCapacities: []int{0}, Action: "1:0", CalldataBytes: 420}}
+	root := crypto.Keccak256Hash(protocolio.AddressWord(user), protocolio.AddressWord(token), protocolio.Word(big.NewInt(20)))
+	replies := func() []multicall.Multicall3Result {
+		return []multicall.Multicall3Result{
+			{Success: true, ReturnData: root.Bytes()}, {Success: true, ReturnData: make([]byte, 32)},
+			{Success: true, ReturnData: make([]byte, 96)}, {Success: true, ReturnData: make([]byte, 32)},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*wire.MerklReward, *[]multicall.Multicall3Result)
+	}{
+		{"truncated replies", func(_ *wire.MerklReward, r *[]multicall.Multicall3Result) { *r = (*r)[:3] }},
+		{"uint208 overflow", func(r *wire.MerklReward, _ *[]multicall.Multicall3Result) {
+			r.Amount = new(big.Int).Lsh(big.NewInt(1), 208).String()
+		}},
+		{"excess API claim", func(r *wire.MerklReward, _ *[]multicall.Multicall3Result) { r.Claimed = "21" }},
+		{"invalid decimals", func(r *wire.MerklReward, _ *[]multicall.Multicall3Result) { r.Token.Decimals = 256 }},
+		{"overlong proof", func(r *wire.MerklReward, _ *[]multicall.Multicall3Result) { r.Proofs = []string{root.Hex()} }},
+		{"stale API amount", func(_ *wire.MerklReward, r *[]multicall.Multicall3Result) { (*r)[2].ReturnData[31] = 21 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reward := wire.MerklReward{Amount: "20", Claimed: "0", Pending: "0", Token: wire.MerklToken{Address: token.Hex()}}
+			values := replies()
+			tc.change(&reward, &values)
+			out, _, err := p.prepareRewards(provider.Snapshot{Account: user}, rewardSet{rows: map[common.Address]*wire.MerklReward{token: &reward}}, func() ([]multicall.Multicall3Result, error) { return values, nil })
+			if err == nil || errors.Is(err, provider.ErrNotReady) || len(out.Actions) != 0 {
+				t.Fatal(out, err)
+			}
+		})
+	}
+}
+
+func TestAutomaticPreflightAndSnapshotErrors(t *testing.T) {
+	s, r, tree := frontendClaims(t)
+	p, err := NewAutomatic(provider.Deps{Chain: reader(nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o, err := p.PrepareRecipe(t.Context(), s, recipes.Recipe{}, tree, nil); err != nil || len(o) != 1 || len(o[0].Actions) != 0 {
+		t.Fatal(o, err)
+	}
+	bad := recipes.Recipe{Steps: [][]byte{{255}}}
+	if _, err := p.RecipeRequirements(s, bad, tree); err == nil {
+		t.Fatal("accepted invalid requirements")
+	}
+	if _, err := p.PrepareRecipe(t.Context(), s, bad, tree, nil); err == nil {
+		t.Fatal("prepared invalid recipe")
+	}
+	for _, id := range []*big.Int{nil, new(big.Int).Lsh(big.NewInt(1), 65)} {
+		s.ChainID = id
+		if _, err := p.PrepareRecipe(t.Context(), s, r, tree, nil); err == nil {
+			t.Fatal("accepted invalid chain")
+		}
+	}
+}
+
+func TestUnavailableRewardAndOptionalGate(t *testing.T) {
+	p := &Automatic{}
+	s := provider.Snapshot{Account: addr(1), ChainID: big.NewInt(1), BlockNumber: big.NewInt(1)}
+	for _, tc := range []struct {
+		name   string
+		tokens []string
+		absent bool
+	}{
+		{"absent runtime reward", []string{common.Address{}.Hex()}, true},
+		{"ambiguous runtime reward", []string{common.Address{}.Hex(), addr(3).Hex()}, false},
+		{"invalid fixed carrier", []string{addr(3).Hex()}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, out, _, err := p.prepareClaim(s, Config{Tokens: tc.tokens}, rewardSet{}, nil, nil)
+			if err == nil || errors.Is(err, errAbsentReward) != tc.absent || len(out.Actions) != 0 {
+				t.Fatal(out, err)
+			}
+		})
+	}
+	gate := recipeClaim{action: recipes.ManagedAction{Step: 0}, cfg: Config{ClaimableInputs: []uint{0}}}
+	ref := new(big.Int).Lsh(big.NewInt(1), 216)
+	call, err := nestedCallArgs.Pack(addr(3), []byte{1, 2, 3, 4}, []*big.Int{ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		step    []byte
+		wantErr bool
+	}{
+		{append([]byte{recipes.Call}, call...), false}, {[]byte{255}, true},
+	} {
+
+		ok, err := canIdleAbsentClaim(recipes.Recipe{Steps: [][]byte{{recipes.Min}, tc.step}}, gate)
+		if ok || (err != nil) != tc.wantErr {
+			t.Fatal(ok, err)
+		}
+	}
+}
+
+func TestRewardFetchErrors(t *testing.T) {
+	for _, body := range []string{"[", "null"} {
+		t.Run(body, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+			defer srv.Close()
+			client, err := protocolio.NewHTTP(protocolio.HTTPConfig{URL: srv.URL}, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rewards(t.Context(), client, addr(1), big.NewInt(1)); err == nil || errors.Is(err, provider.ErrNotReady) {
+				t.Fatal("invalid reward API body classified as usable", err)
+			}
+		})
+	}
+}
+
+func TestStandaloneClaimHonorsPinnedToken(t *testing.T) {
+	s := provider.Snapshot{Account: addr(1)}
+	wanted, other := addr(2), addr(3)
+	claim := recipeClaim{cfg: Config{Tokens: []string{wanted.Hex()}}, layout: &claimLayout{tokens: []common.Address{wanted}}}
+	p := &Automatic{}
+	// A ready reward for another asset is insufficient. The provider must
+	// return idle without trying a getter or substituting that token.
+	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{rows: map[common.Address]*wire.MerklReward{other: {}}}); len(outputs) != 0 || !errors.Is(err, provider.ErrNotReady) {
+		t.Fatal(outputs, err)
+	}
+	// A matching token reaches carrier validation. Errors must surface without
+	// creating an execution or becoming an idle outcome.
+	if outputs, err := p.prepareAll(t.Context(), s, claim, rewardSet{rows: map[common.Address]*wire.MerklReward{wanted: {}}}); len(outputs) != 0 || err == nil || errors.Is(err, provider.ErrNotReady) {
+		t.Fatal(outputs, err)
 	}
 }

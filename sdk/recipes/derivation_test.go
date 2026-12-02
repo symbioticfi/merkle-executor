@@ -136,3 +136,90 @@ func TestFixedRecipeAmounts(t *testing.T) {
 		}
 	}
 }
+
+func TestCloneTreeSeparatesAuthenticatedMetadata(t *testing.T) {
+	src := singleTree(t)
+	account := testTarget
+	src.Account, src.ChainID = &account, big.NewInt(1)
+	src.Leaves[0].Proof = []common.Hash{{1}}
+	cloned := CloneTree(src)
+	cloned.Account[0] ^= 1
+	cloned.ChainID.SetInt64(3)
+	cloned.Leaves[0].Proof[0][0] = 10
+	cloned.Leaves[0].Data[0] = 0
+	cloned.Leaves[0].DataMask[38] = 0
+	cloned.Leaves[0].Value.SetInt64(7)
+	if *src.Account != testTarget || src.ChainID.Int64() != 1 || src.Leaves[0].Proof[0][0] != 1 || src.Leaves[0].Data[0] == 0 || src.Leaves[0].DataMask[38] != 255 || src.Leaves[0].Value.Sign() != 0 || CloneTree(nil) != nil {
+		t.Fatal("mutating a provider copy changed the authenticated source")
+	}
+}
+
+func TestEconomicConstraintsRejectUnavailableSources(t *testing.T) {
+	eq := func(a, b *big.Int) []byte { return step(Equal, pack(t, binaryArgs, a, b)) }
+	le := func(a, b *big.Int) []byte { return step(LessOrEqual, pack(t, binaryArgs, a, b)) }
+	add := step(Add, pack(t, binaryArgs, literal(0), literal(7)))
+	v := Value{Source: Input, Value: big.NewInt(0)}
+	for _, tc := range []struct {
+		name                  string
+		steps                 [][]byte
+		wantBudget, wantFloor bool
+	}{
+		{"unrelated comparison", [][]byte{eq(input(0), literal(7)), le(input(1), literal(0))}, true, true},
+		{"upper via anchored input", [][]byte{eq(input(1), literal(8)), eq(input(0), literal(7)), le(input(0), input(1))}, true, true},
+		{"malformed comparison", [][]byte{eq(input(0), literal(7)), {LessOrEqual}}, false, false},
+		{"malformed equality", [][]byte{{Equal}}, false, false},
+		{"empty instruction", [][]byte{{}}, false, false},
+		{"unresolved lower bound", [][]byte{eq(input(0), literal(7)), le(input(1), input(0))}, false, false},
+		{"unresolved upper bound", [][]byte{eq(input(0), literal(7)), le(input(0), input(1))}, false, true},
+		{"forward equality", [][]byte{eq(input(0), result(1)), add}, false, false},
+		{"forward upper result", [][]byte{eq(input(0), literal(7)), le(input(0), result(2)), add}, false, true},
+		{"forward lower result", [][]byte{eq(input(0), literal(7)), le(result(2), input(0)), add}, false, false},
+		{"malformed upstream upper result", [][]byte{{Add}, eq(input(0), literal(7)), le(input(0), result(0))}, false, true},
+		{"malformed upstream lower result", [][]byte{{Add}, eq(input(0), literal(7)), le(result(0), input(0))}, false, false},
+		{"nonexistent upper result", [][]byte{eq(input(0), literal(7)), le(input(0), result(4))}, false, true},
+		{"nonexistent lower result", [][]byte{eq(input(0), literal(7)), le(result(4), input(0))}, false, false},
+		{"ambiguous equalities", [][]byte{eq(input(0), literal(7)), eq(input(0), literal(8))}, false, true},
+		{"no associated floor", [][]byte{add, le(input(1), literal(7))}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Recipe{Steps: tc.steps}
+			_, be := Budget(r, v, uint(len(r.Steps)))
+			_, fe := Floor(r, v, uint(len(r.Steps)))
+			if (be == nil) != tc.wantBudget || (fe == nil) != tc.wantFloor {
+				t.Fatalf("budget=%v floor=%v", be, fe)
+			}
+		})
+	}
+	for _, bad := range []Value{{Source: Input}, {Source: 77, Value: big.NewInt(0)}, {Source: Result, Value: big.NewInt(0)}} {
+		if _, err := ExactValue(Recipe{Steps: [][]byte{add}}, bad, 0); err == nil {
+			t.Fatal("accepted unusable exact source", bad)
+		}
+		if _, err := Floor(Recipe{Steps: [][]byte{add}}, bad, 0); err == nil {
+			t.Fatal("accepted unusable floor", bad)
+		}
+	}
+	if _, err := ExactValue(Recipe{}, v, 5); err == nil {
+		t.Fatal("accepted unanchored input with oversized search bound")
+	}
+}
+
+func TestEconomicDependencyAndResultErrors(t *testing.T) {
+	eq := step(Equal, pack(t, binaryArgs, input(0), result(0)))
+	badAdd := step(Add, pack(t, binaryArgs, result(3), literal(0)))
+	r := Recipe{Steps: [][]byte{{Read}, eq, badAdd}}
+	for _, v := range []Value{{Source: Result}, {Source: Input, Value: new(big.Int).Lsh(big.NewInt(1), 80)}, {Source: Result, Value: big.NewInt(1)}, {Source: Input, Value: big.NewInt(0)}, {Source: Result, Value: big.NewInt(2)}} {
+		if _, err := dependencies(r, []Value{v}); err == nil {
+			t.Fatal("accepted unresolved dependency", v)
+		}
+	}
+	r.Steps[0] = step(Add, pack(t, binaryArgs, literal(2), literal(3)))
+	if deps, err := dependencies(r, []Value{decodeValue(result(0)), decodeValue(result(0))}); err != nil || len(deps) != 1 {
+		t.Fatal("shared result dependency", deps, err)
+	}
+	amount := decodeValue(literal(5))
+	for _, economic := range []EconomicValue{{}, {Expression: decodeValue(input(0))}, {Expression: decodeValue(result(0))}, {Expression: amount, Upper: []Value{{}}}, {Expression: amount, Lower: []Value{{}}}} {
+		if _, err := EconomicResult(economic, nil); err == nil {
+			t.Fatal("accepted unavailable economic result", economic)
+		}
+	}
+}

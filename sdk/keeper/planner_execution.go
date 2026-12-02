@@ -57,10 +57,10 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			block = new(big.Int).SetUint64(result.Prepared.Snapshot.BlockNumber)
 		}
 	}
-	if block == nil {
-		return ExecutionPlan{}, candidateFailures(failures)
-	}
 	batch.Failures = failures
+	if block == nil {
+		return batch, candidateFailures(failures)
+	}
 	forwarded := p.Sender != (common.Address{}) && p.Sender != p.Caller
 	if supportsBatch && len(strategies) > 1 && !forwarded {
 		delegated, err = recipes.SupportsDelegatedBatch(ctx, reader, p.Caller, block)
@@ -106,7 +106,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			}
 			// Admit provisional reservations before they exclude sibling executors.
 			fitted, fitErr := p.fit(ctx, batch, selected, strategies, nil)
-			if fitErr != nil && !errors.Is(fitErr, provider.ErrNotReady) && len(fitted.Failures) == 0 {
+			if fitErr != nil && !onlyNotReady(fitErr) && len(fitted.Failures) == 0 {
 				return ExecutionPlan{}, fitErr
 			}
 			batch = fitted
@@ -142,7 +142,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			continue
 		}
 		plan, repeat, buildErr := p.buildPlan(ctx, strategy, snap, recipes.CloneRecipe(discovered[i].Prepared.Recipe), recipes.CloneTree(artifact.tree))
-		if errors.Is(buildErr, provider.ErrNotReady) {
+		if onlyNotReady(buildErr) {
 			continue
 		}
 		if buildErr != nil {
@@ -152,7 +152,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 		if repeat && supportsBatch {
 			repeated, batchErr := recipes.BatchExecution(ctx, reader, plan.Recipe, plan.Calldata, gasLimit)
 			err = batchErr
-			if errors.Is(err, provider.ErrNotReady) {
+			if onlyNotReady(err) {
 				if !delegated {
 					continue
 				}
@@ -190,7 +190,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 				batch.To = snap.Executor
 			}
 			err = p.validateExecution(ctx, &batch, selected)
-			if errors.Is(err, provider.ErrNotReady) {
+			if onlyNotReady(err) {
 				batch = ExecutionPlan{Failures: failures}
 				selected = nil
 				composition = newExecutionComposition()
@@ -269,7 +269,7 @@ func (p *Planner) fit(ctx context.Context, batch ExecutionPlan, selected []recip
 			}
 			members, prepared := candidates[:0], selected[:0]
 			for i, entry := range candidates {
-				if drop[i] && !errors.Is(err, provider.ErrNotReady) {
+				if drop[i] && !onlyNotReady(err) {
 					if batch.Failures == nil {
 						batch.Failures = map[string]error{}
 					}
