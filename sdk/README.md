@@ -10,7 +10,7 @@ state on disk.
 - `recipes`: exact committed program discovery, permission proofs, numerical
   dependencies, caller-correct prefix lenses, assembly and batch validation.
 - `keeper`: shared planner and RAM scheduler with per-envelope receipt tracking, due times,
-  per-process revert halts and external account reservations.
+  revert backoff and external account reservations.
 - `provider`: authorized outputs and optional typed RAM settlement tasks.
 - `providers`: isolated CoW, Liquid Lane consumer RFQ, Merkl, native issuer and
   3F claim discovery, and Aave capacity integrations. Other native policy remains

@@ -415,19 +415,63 @@ func TestRAMSettlementReservesAccountAndRetriesTask(t *testing.T) {
 		t.Fatalf("task did not settle: %d", calls)
 	}
 }
-func TestRAMRevertHaltsEverySelectedMember(t *testing.T) {
+func TestRAMRevertRetriesAfterBackoff(t *testing.T) {
 	k, p, s := runtimeHarness(t)
+	revert := func() {
+		t.Helper()
+		if err := k.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.result = confirmedResult()
+		s.result.Reverted = true
+		if err := k.Tick(t.Context()); err == nil {
+			t.Fatal("revert hidden")
+		}
+	}
+	revert()
+	_ = k.Tick(t.Context())
+	if len(p.visits) != 1 || len(s.requests) != 1 || k.Pending() || k.reverts["one"] != 1 {
+		t.Fatal("reverted recipe repeated before its backoff")
+	}
+	if wait := time.Until(k.next["one"]); wait <= 59*time.Minute || wait > time.Hour {
+		t.Fatalf("first retry in %s, want the one-hour interval", wait)
+	}
+	// Once the backoff passes, the strategy is prepared and sent again.
+	k.next["one"] = time.Now()
+	revert()
+	if len(p.visits) != 2 || len(s.requests) != 2 || k.reverts["one"] != 2 {
+		t.Fatalf("strategy not retried after its backoff: prepares=%d sends=%d", len(p.visits), len(s.requests))
+	}
+	// A confirmed transaction clears the count.
+	k.next["one"] = time.Now()
 	if err := k.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	s.result = confirmedResult()
-	s.result.Reverted = true
-	if err := k.Tick(t.Context()); err == nil {
-		t.Fatal("revert hidden")
+	if err := k.Tick(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	_ = k.Tick(t.Context())
-	if len(p.visits) != 1 || len(s.requests) != 1 || k.Pending() {
-		t.Fatal("reverted recipe repeated")
+	if _, counted := k.reverts["one"]; counted {
+		t.Fatal("a confirmed transaction kept the revert count")
+	}
+}
+
+func TestRevertBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		interval time.Duration
+		reverts  int
+		want     time.Duration
+	}{
+		{0, 1, time.Minute},
+		{15 * time.Second, 1, time.Minute},
+		{15 * time.Second, 3, 4 * time.Minute},
+		{10 * time.Minute, 2, 20 * time.Minute},
+		{10 * time.Minute, 20, time.Hour},
+		{2 * time.Hour, 1, time.Hour},
+	} {
+		if got := revertBackoff(tc.interval, tc.reverts); got != tc.want {
+			t.Fatalf("revertBackoff(%s, %d) = %s, want %s", tc.interval, tc.reverts, got, tc.want)
+		}
 	}
 }
 func TestRAMIdleAndInvalidPreparationRemainDistinct(t *testing.T) {
