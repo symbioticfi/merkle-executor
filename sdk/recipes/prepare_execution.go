@@ -53,10 +53,7 @@ func PrepareExecution(ctx context.Context, reader Reader, prepared PreparedRecip
 		}
 		var skip []uint
 		for _, slot := range inspection.Slots {
-			if slot.StepIndex >= options.CompactBefore || slot.Operation != Manage || slot.Gate.Source != Result {
-				continue
-			}
-			if !hasActionReplacement(slot, actions) {
+			if compactable(slot, options.CompactBefore) && !hasActionReplacement(slot, actions) {
 				skip = append(skip, slot.StepIndex)
 			}
 		}
@@ -68,6 +65,35 @@ func PrepareExecution(ctx context.Context, reader Reader, prepared PreparedRecip
 		}
 	}
 	return attempt(nil)
+}
+
+// CompactRuntimeBefore empties result-gated Manage payloads before the given
+// step in a single assembled execution. Nil means there is nothing to compact.
+// The caller must preserve any externally substituted actions by putting them
+// outside the range and simulate the compact call in its final envelope.
+func CompactRuntimeBefore(data []byte, before uint) ([]byte, error) {
+	if before == 0 {
+		return nil, nil
+	}
+	execution, err := decodeExecution(data)
+	if err != nil {
+		return nil, err
+	}
+	changed := false
+	for _, slot := range execution.inspection.Slots {
+		if compactable(slot, before) && len(execution.runtime[slot.Index]) > 0 {
+			execution.runtime[slot.Index] = nil
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, nil
+	}
+	return executorABI.TryPackExecute(execution.recipe.Queries, execution.recipe.Steps, execution.inputs, execution.runtime)
+}
+
+func compactable(slot RuntimeSlot, before uint) bool {
+	return slot.StepIndex < before && slot.Operation == Manage && slot.Gate.Source == Result
 }
 
 func hasActionReplacement(slot RuntimeSlot, actions map[string]hexutil.Bytes) bool {

@@ -233,7 +233,7 @@ func (p *Planner) buildPlan(ctx context.Context, strategy Strategy, snap recipes
 	if selfContained && len(plan.Results) == 0 {
 		for _, group := range plan.Outputs {
 			for _, out := range group {
-				if len(out.Results)+len(out.Inputs)+len(out.Actions)+len(out.SkipSteps) != 0 || out.Task != nil {
+				if len(out.Results)+len(out.Inputs)+len(out.Actions)+len(out.SkipSteps) != 0 || out.Task != nil || out.CompactBefore != 0 {
 					selfContained = false
 				}
 			}
@@ -329,7 +329,7 @@ func executionOutput(group []provider.Output, index, count int) (provider.Output
 	}
 	if len(group) == 1 {
 		out := group[0]
-		if len(out.Inputs)+len(out.Actions)+len(out.Results)+len(out.SkipSteps) == 0 {
+		if len(out.Inputs)+len(out.Actions)+len(out.Results)+len(out.SkipSteps) == 0 && out.CompactBefore == 0 {
 			return out, nil
 		}
 	}

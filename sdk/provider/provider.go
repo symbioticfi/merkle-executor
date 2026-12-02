@@ -109,6 +109,9 @@ type Output struct {
 	Actions   map[string]hexutil.Bytes `json:"actions,omitempty"`
 	SkipSteps []uint                   `json:"skipSteps,omitempty"`
 	Data      json.RawMessage          `json:"data,omitempty"`
+	// CompactBefore optionally tries empty result-gated Manage payloads before this step.
+	// The keeper must admit the exact compact or full execution through simulation.
+	CompactBefore uint `json:"-"`
 	// Task retains optional external settlement work for this process only.
 	Task Task `json:"-"`
 }

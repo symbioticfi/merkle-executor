@@ -1,6 +1,7 @@
 package recipes
 
 import (
+	"bytes"
 	"context"
 	"math/big"
 	"slices"
@@ -11,6 +12,33 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/go-errors/errors"
 )
+
+func TestCompactRuntimeBeforeKeepsCommittedArguments(t *testing.T) {
+	tree := singleTree(t)
+	leaf := tree.Leaves[0].Hash
+	recipe := Recipe{Steps: [][]byte{
+		step(Add, pack(t, binaryArgs, input(0), literal(0))),
+		manageStep(t, leaf, result(0), nil),
+		manageStep(t, leaf, literal(1), nil),
+		manageStep(t, leaf, result(0), nil),
+	}}
+	full, _, err := Assemble(recipe, tree, map[uint]string{0: "17"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(full)
+	data, err := CompactRuntimeBefore(full, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _, err := Assemble(recipe, tree, map[uint]string{0: "17"}, nil, []uint{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, want) || !bytes.Equal(full, original) {
+		t.Fatal("compaction changed more than the optional runtime slot")
+	}
+}
 
 type compactExecutionReader struct {
 	*fakeReader

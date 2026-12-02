@@ -193,5 +193,9 @@ It keeps explicit action replacements and simulates the exact routed call.
 If the contract rejects the compact call, the SDK assembles and simulates
 the full payload. Any returned call has passed fresh identity and role checks
 and simulation.
+The keeper accepts the same boundary as an optional provider output and tries
+compaction during final admission. Callers that own an external settlement
+envelope can use `recipes.CompactRuntimeBefore` and admit either variant through
+their own full-envelope simulation.
 The helper does not infer an authority from arbitrary account bytecode, schedule
 delayed calls, grant roles, or change any recipe instruction or permission.
