@@ -91,6 +91,17 @@ func TestPlannerAdmitsOnlyTheSimulatedCompaction(t *testing.T) {
 	}
 }
 
+func TestPlannerRejectsMalformedCompactionBeforeSimulation(t *testing.T) {
+	p, r, _, batch := scaleFixture(t, 1)
+	p.Chain = nil
+	plan := &batch.Members[0].Plan
+	plan.Outputs = [][]provider.Output{{{CompactBefore: 1}}}
+	plan.Calldata = []byte{1}
+	if err := p.validateExecution(t.Context(), &batch, r.members); err == nil || !bytes.Equal(plan.Calldata, []byte{1}) {
+		t.Fatalf("malformed execution changed or reached validation: %x, %v", plan.Calldata, err)
+	}
+}
+
 func TestPlannerFitShrinksEnvelopesToConfiguredGasBudget(t *testing.T) {
 	for _, kind := range []string{"same executor", "delegated"} {
 		t.Run(kind, func(t *testing.T) {

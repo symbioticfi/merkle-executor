@@ -5,6 +5,7 @@ import (
 	"context"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum"
@@ -37,6 +38,23 @@ func TestCompactRuntimeBeforeKeepsCommittedArguments(t *testing.T) {
 	}
 	if !bytes.Equal(data, want) || !bytes.Equal(full, original) {
 		t.Fatal("compaction changed more than the optional runtime slot")
+	}
+	for _, tc := range []struct {
+		name   string
+		data   []byte
+		before uint
+		fail   bool
+	}{
+		{name: "disabled", data: full},
+		{name: "malformed", data: []byte{1}, before: 3, fail: true},
+		{name: "already compact", data: data, before: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CompactRuntimeBefore(tc.data, tc.before)
+			if got != nil || (err != nil) != tc.fail {
+				t.Fatalf("compaction returned %x with error %v", got, err)
+			}
+		})
 	}
 }
 
@@ -126,6 +144,30 @@ func TestPrepareExecutionCompactsConditionalRuntime(t *testing.T) {
 			}
 			if compact := len(execution.runtime[0]) == 0; compact != tc.want[len(tc.want)-1] {
 				t.Fatal("returned a different variant from the last simulation")
+			}
+		})
+	}
+}
+
+func TestPrepareExecutionRejectsInvalidInputsBeforeSimulation(t *testing.T) {
+	caller := common.Address{1}
+	recipe := Recipe{Steps: [][]byte{step(Add, pack(t, binaryArgs, input(0), literal(0)))}}
+	for _, tc := range []struct {
+		name   string
+		recipe Recipe
+		inputs map[uint]string
+		sender common.Address
+		want   string
+	}{
+		{name: "malformed recipe", recipe: Recipe{Steps: [][]byte{nil}}, sender: caller, want: "empty instruction"},
+		{name: "missing input", recipe: recipe, sender: caller, want: "input 0 is required"},
+		{name: "missing sender", recipe: recipe, inputs: map[uint]string{0: "0"}, want: "invalid executor routing identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared := PreparedRecipe{Snapshot: Snapshot{Executor: common.Address{2}, Caller: caller}, Recipe: tc.recipe}
+			call, err := PrepareExecution(t.Context(), nil, prepared, nil, tc.sender, tc.inputs, nil, ExecutionOptions{CompactBefore: 1})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(call.Data) != 0 {
+				t.Fatalf("prepare returned %x with error %v, want %q", call.Data, err, tc.want)
 			}
 		})
 	}
