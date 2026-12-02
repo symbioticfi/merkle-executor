@@ -304,11 +304,11 @@ func TestInterruptedFactorySearchPreservesLastVerifiedCount(t *testing.T) {
 			chain := &chainFixture{t: t, factory: cfg.Factory, account: s.Account, count: 7, failedAddress: requestAt(cfg.Factory, tc.index)}
 			hint := factoryHint{chainID: s.ChainID.String(), factory: cfg.Factory, count: tc.hint}
 			p := &Provider{chain: chain, hint: hint}
-			if n, err := p.count(t.Context(), s, cfg.Factory); !errors.Is(err, context.Canceled) || n != 0 || p.hint != hint {
+			if n, err := p.count(t.Context(), chain, s, cfg.Factory); !errors.Is(err, context.Canceled) || n != 0 || p.hint != hint {
 				t.Fatalf("interrupted count=%d, hint=%+v, err=%v", n, p.hint, err)
 			}
 			chain.failedAddress = common.Address{}
-			if n, err := p.count(t.Context(), s, cfg.Factory); err != nil || n != 7 || p.hint.count != 7 {
+			if n, err := p.count(t.Context(), chain, s, cfg.Factory); err != nil || n != 7 || p.hint.count != 7 {
 				t.Fatalf("rediscovery count=%d err=%v", n, err)
 			}
 		})
@@ -324,7 +324,7 @@ func TestFactoryMembershipSearchStopsAtNonceBound(t *testing.T) {
 	const lastCount = (math.MaxUint64-9)/3 + 1
 	for scan := 0; scan < 2; scan++ {
 		before := chain.factoryReads
-		n, err := p.count(t.Context(), s, cfg.Factory)
+		n, err := p.count(t.Context(), chain, s, cfg.Factory)
 		if err != nil || n != lastCount || (scan == 1 && chain.factoryReads-before != 1) {
 			t.Fatalf("count=%d, reads=%d err=%v", n, chain.factoryReads-before, err)
 		}
