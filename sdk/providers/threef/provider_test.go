@@ -34,6 +34,7 @@ func readFixture(t *testing.T, path string) (provider.Snapshot, recipes.Recipe, 
 	}
 	var v struct {
 		Account common.Address
+		ChainID int64
 		Recipe  hexutil.Bytes
 	}
 	if err = json.Unmarshal(raw, &v); err != nil {
@@ -47,7 +48,7 @@ func readFixture(t *testing.T, path string) (provider.Snapshot, recipes.Recipe, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return provider.Snapshot{ChainID: big.NewInt(1), BlockNumber: big.NewInt(12), Account: v.Account}, r, tree
+	return provider.Snapshot{ChainID: big.NewInt(v.ChainID), BlockNumber: big.NewInt(12), Account: v.Account}, r, tree
 }
 func TestExactFrontendClaimPermission(t *testing.T) {
 	s, r, tree := fixture(t)

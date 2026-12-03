@@ -37,6 +37,7 @@ type config struct {
 	Offset      int
 	Template    hexutil.Bytes
 	BaseManager common.Address
+	BaseChainID uint64
 }
 
 func NewAutomatic(deps provider.Deps) (keeper.Provider, error) {
@@ -55,10 +56,13 @@ func derive(s provider.Snapshot, r recipes.Recipe, tree *recipes.Tree) (config, 
 	if err != nil {
 		return config{}, false, err
 	}
-	if s.ChainID != nil && s.ChainID.Cmp(big.NewInt(1)) == 0 && len(r.Queries) == 0 && len(actions) == 4 &&
+	if s.ChainID != nil && s.ChainID.IsUint64() && len(r.Queries) == 0 && len(actions) == 4 &&
 		actions[0].Step == actions[3].Step && unconditional(actions[0]) && baseClaimAmountChecked(r, actions[0].Step) {
-		if manager, ok := baseClaimLayout(actions, s.Account); ok {
-			return config{Factory: baseFactory, BaseManager: manager}, true, nil
+		baseChainID := BaseDestinationChainID(s.ChainID.Uint64())
+		if route, ok := baseClaimRoutes[baseChainID]; ok {
+			if manager, ok := route.baseClaimLayout(actions, s.Account); ok {
+				return config{Factory: route.factory, BaseManager: manager, BaseChainID: baseChainID}, true, nil
+			}
 		}
 	}
 	if len(r.Queries) != 0 || len(r.Steps) != 1 || len(actions) != 1 {
@@ -100,7 +104,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 		if p.base == nil {
 			return nil, errors.New("Base 3F claims require chain.baseRpcUrl")
 		}
-		s, err = baseClaimSnapshot(ctx, p.base, s, c.BaseManager)
+		s, err = baseClaimSnapshot(ctx, p.base, s, c.BaseManager, c.BaseChainID)
 		if err != nil {
 			return nil, err
 		}
@@ -167,7 +171,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 				if len(asset) != 32 {
 					return nil, errors.New("invalid Base 3F asset response")
 				}
-				if !bytes.Equal(asset, common.LeftPadBytes(baseUSDC.Bytes(), 32)) {
+				if !bytes.Equal(asset, common.LeftPadBytes(baseClaimRoutes[c.BaseChainID].asset.Bytes(), 32)) {
 					continue
 				}
 				amount, err := quoteBaseRedemption(ctx, reader, s, address)

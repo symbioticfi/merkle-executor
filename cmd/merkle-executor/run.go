@@ -109,7 +109,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	var base threef.BaseReader
 	if cfg.Chain.BaseRPCURL != "" {
 		baseContext, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
-		baseClient, dialErr := chain.Dial(baseContext, cfg.Chain.BaseRPCURL, "", big.NewInt(threef.BaseChainID), common.HexToAddress(config.StandardMulticall3))
+		baseClient, dialErr := chain.Dial(baseContext, cfg.Chain.BaseRPCURL, "", new(big.Int).SetUint64(threef.BaseDestinationChainID(cfg.Chain.ChainID)), common.HexToAddress(config.StandardMulticall3))
 		cancel()
 		if dialErr != nil {
 			return nil, errors.New("connect to Base RPC for 3F claims")

@@ -15,6 +15,7 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 	"github.com/symbioticfi/merkle-executor/sdk/permissions"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
+	"github.com/symbioticfi/merkle-executor/sdk/providers/threef"
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
 )
 
@@ -140,8 +141,8 @@ func (c *Config) Validate() error {
 	}
 	if c.Chain.BaseRPCURL != "" {
 		baseURL, err := url.Parse(c.Chain.BaseRPCURL)
-		if c.Chain.ChainID != 1 || err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
-			return errors.New("chain.baseRpcUrl requires an HTTP(S) Base endpoint and Ethereum chainId 1")
+		if threef.BaseDestinationChainID(c.Chain.ChainID) == 0 || err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
+			return errors.New("chain.baseRpcUrl requires an HTTP(S) endpoint for the paired Base or Base Sepolia chain")
 		}
 	}
 	if c.Signer.Address != "" {

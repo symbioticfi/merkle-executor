@@ -45,20 +45,36 @@ func (c *baseChainFixture) CallContract(ctx context.Context, msg ethereum.CallMs
 }
 
 func TestBaseClaimsUseTheCompiledRecipeAndOnlyReadyUSDCRequests(t *testing.T) {
-	s, recipe, tree := readFixture(t, "testdata/frontend-base-claim.json")
+	for _, tc := range []struct {
+		name        string
+		baseChainID uint64
+	}{
+		{"frontend-base-claim", 8453},
+		{"frontend-base-sepolia-claim", 84532},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkBaseClaim(t, "testdata/"+tc.name+".json", tc.baseChainID)
+		})
+	}
+}
+
+func checkBaseClaim(t *testing.T, fixture string, baseChainID uint64) {
+	t.Helper()
+	s, recipe, tree := readFixture(t, fixture)
 	cfg, ok, err := derive(s, recipe, tree)
-	if err != nil || !ok || cfg.BaseManager == (common.Address{}) {
+	if err != nil || !ok || cfg.BaseManager == (common.Address{}) || cfg.BaseChainID != baseChainID {
 		t.Fatalf("Curator Base claim not recognized: %v", err)
 	}
-	first, other, pending := requestAt(baseFactory, 0), requestAt(baseFactory, 1), requestAt(baseFactory, 2)
+	route := baseClaimRoutes[cfg.BaseChainID]
+	first, other, pending := requestAt(route.factory, 0), requestAt(route.factory, 1), requestAt(route.factory, 2)
 	base := &baseChainFixture{
 		chainFixture: &chainFixture{
-			t: t, account: cfg.BaseManager, factory: baseFactory, count: 3,
+			t: t, account: cfg.BaseManager, factory: route.factory, count: 3,
 			owned: map[common.Address]bool{first: true, other: true, pending: true},
 			ready: map[common.Address]bool{first: true, other: true},
 		},
 		ethereumAccount: s.Account,
-		assets:          map[common.Address]common.Address{first: baseUSDC, other: common.HexToAddress("0x1234")},
+		assets:          map[common.Address]common.Address{first: route.asset, other: common.HexToAddress("0x1234")},
 	}
 	p := &Provider{base: base}
 	requirements, err := p.RecipeRequirements(s, recipe, tree)
@@ -77,6 +93,14 @@ func TestBaseClaimsUseTheCompiledRecipeAndOnlyReadyUSDCRequests(t *testing.T) {
 	}
 	if _, _, err := recipes.Assemble(recipe, tree, out[0].Inputs, nil, nil); err != nil {
 		t.Fatalf("provider output does not satisfy actual Curator permissions: %v", err)
+	}
+	otherNetwork := s
+	otherNetwork.ChainID = big.NewInt(1)
+	if s.ChainID.Int64() == 1 {
+		otherNetwork.ChainID = big.NewInt(11155111)
+	}
+	if _, supported, err := derive(otherNetwork, recipe, tree); err != nil || supported {
+		t.Fatalf("accepted a claim committed to the other network: %v", err)
 	}
 	base.ethereumAccount = common.HexToAddress("0x1234")
 	if _, err := p.PrepareRecipe(t.Context(), s, recipe, tree, nil); err == nil {
@@ -102,7 +126,7 @@ func TestBaseClaimRejectsChangesToTheFixedPortalPayload(t *testing.T) {
 		changed := append([]recipes.ManagedAction(nil), actions...)
 		changed[tc.action].Leaf.Data = bytes.Clone(actions[tc.action].Leaf.Data)
 		changed[tc.action].Leaf.Data[tc.offset] ^= 1
-		if _, ok := baseClaimLayout(changed, snapshot.Account); ok {
+		if _, ok := baseClaimRoutes[8453].baseClaimLayout(changed, snapshot.Account); ok {
 			t.Fatalf("accepted modified fixed calldata for action %d at byte %d", tc.action, tc.offset)
 		}
 	}
