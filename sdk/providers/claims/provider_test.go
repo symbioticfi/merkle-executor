@@ -18,17 +18,18 @@ import (
 )
 
 type chain struct {
-	t           *testing.T
-	fail        bool
-	ready       bool
-	maximum     *big.Int
-	synchronous bool
-	rejectClaim bool
-	failMaximum bool
-	malformed   string
-	failClaim   bool
-	readError   error
-	failGetter  string
+	t              *testing.T
+	fail           bool
+	ready          bool
+	maximum        *big.Int
+	synchronous    bool
+	rejectClaim    bool
+	failMaximum    bool
+	malformed      string
+	failClaim      bool
+	readError      error
+	failGetter     string
+	mellowRequests []mellowRequest
 }
 
 func (c *chain) CallContract(_ context.Context, msg ethereum.CallMsg, block *big.Int) ([]byte, error) {
@@ -44,7 +45,10 @@ func (c *chain) CallContract(_ context.Context, msg ethereum.CallMsg, block *big
 	}
 	m, err := contractABI.MethodById(msg.Data[:4])
 	if err != nil {
-		return nil, err
+		m, err = mellowABI.MethodById(msg.Data[:4])
+		if err != nil {
+			return nil, err
+		}
 	}
 	if c.failGetter == m.Name {
 		return nil, c.readError
@@ -58,7 +62,7 @@ func (c *chain) CallContract(_ context.Context, msg ethereum.CallMsg, block *big
 	}
 	n := int64(0)
 	switch m.Name {
-	case "deposit", "mint", "withdraw", "redeem", "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequest0", "claimWithdrawRequest", "claimInstantWithdrawRequest", "claimDepositEscrow", "claimRedeemEscrow", "claimCancelDepositRequest", "claimCancelRedeemRequest":
+	case "claim", "deposit", "mint", "withdraw", "redeem", "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequest0", "claimWithdrawRequest", "claimInstantWithdrawRequest", "claimDepositEscrow", "claimRedeemEscrow", "claimCancelDepositRequest", "claimCancelRedeemRequest":
 		if msg.From != common.HexToAddress("0xa1") {
 			c.t.Fatal("native preflight sender differs from account")
 		}
@@ -69,6 +73,15 @@ func (c *chain) CallContract(_ context.Context, msg ethereum.CallMsg, block *big
 			return nil, errors.New("execution reverted: unavailable")
 		}
 		return nil, nil
+	case "requestsOf":
+		if args[0].(common.Address) != common.HexToAddress("0xa1") {
+			c.t.Fatal("claim requests belong to another account")
+		}
+		offset, limit := int(args[1].(*big.Int).Int64()), int(args[2].(*big.Int).Int64())
+		if offset >= len(c.mellowRequests) {
+			return m.Outputs.Pack([]mellowRequest{})
+		}
+		return m.Outputs.Pack(c.mellowRequests[offset:min(offset+limit, len(c.mellowRequests))])
 	case "maxDeposit", "maxMint", "maxWithdraw", "maxRedeem":
 		if c.failMaximum {
 			return nil, errors.New("execution reverted: broken maximum")
@@ -131,12 +144,20 @@ func fixture(t *testing.T, name string, args ...any) (provider.Snapshot, recipes
 	if lookup == "claimWithdrawRequestForEpoch" {
 		lookup = "claimWithdrawRequest0"
 	}
-	data, err := contractABI.Pack(lookup, args...)
+	contract := contractABI
+	if name == "claim" {
+		contract = mellowABI
+	}
+	data, err := contract.Pack(lookup, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mask := make([]byte, len(data))
 	switch name {
+	case "claim":
+		for i := mellowTimestampOffset + 28; i < len(data); i++ {
+			mask[i] = 255
+		}
 	case "deposit", "mint", "withdraw", "redeem", "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequestForEpoch":
 		for i := 4; i < 36; i++ {
 			mask[i] = 255
@@ -621,5 +642,34 @@ func TestClaimReadsRejectIncompleteGetterArguments(t *testing.T) {
 	}
 	if _, err := p.readAll(t.Context(), s, target, "getWithdrawalRequest", [][]any{{s.Account, new(big.Int)}, {s.Account}}); err == nil {
 		t.Fatal("batch accepted a missing request ID")
+	}
+}
+
+func TestMellowClaimsOnlyFundedTimestamps(t *testing.T) {
+	account := common.HexToAddress("0xa1")
+	s, r, tree := fixture(t, "claim", account, []uint32{0})
+	requests := make([]mellowRequest, 17)
+	for i := range requests {
+		requests[i] = mellowRequest{Timestamp: big.NewInt(int64(100 + i)), Shares: big.NewInt(1), Assets: big.NewInt(9)}
+	}
+	requests[16].IsClaimable = true
+	chain := &chain{t: t, mellowRequests: requests}
+	p := &Provider{chain}
+	out, err := p.PrepareRecipe(context.Background(), s, r, tree, nil)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("expected one funded claim, got %d: %v", len(out), err)
+	}
+	data := out[0].Actions["0:0"]
+	args, err := mellowABI.Methods["claim"].Inputs.Unpack(data[4:])
+	if err != nil || args[0] != account || len(args[1].([]uint32)) != 1 || args[1].([]uint32)[0] != 116 {
+		t.Fatalf("unexpected claim: %x: %v", data, err)
+	}
+	requests[16].IsClaimable = false
+	if _, err := p.PrepareRecipe(context.Background(), s, r, tree, nil); !errors.Is(err, provider.ErrNotReady) {
+		t.Fatalf("unfunded requests should remain idle: %v", err)
+	}
+	_, r, tree = fixture(t, "claim", common.HexToAddress("0xbeef"), []uint32{0})
+	if _, err := p.PrepareRecipe(context.Background(), s, r, tree, nil); err == nil || errors.Is(err, provider.ErrNotReady) {
+		t.Fatalf("a different recipient must be rejected: %v", err)
 	}
 }
