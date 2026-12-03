@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/go-errors/errors"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 	"github.com/symbioticfi/merkle-executor/sdk/permissions"
@@ -35,6 +35,7 @@ type Curator struct {
 
 type Chain struct {
 	RPCURL           string   `yaml:"rpcUrl"`
+	BaseRPCURL       string   `yaml:"baseRpcUrl"`
 	WriteRPCURL      string   `yaml:"writeRpcUrl"` // Accepted for existing configuration files.
 	ChainID          uint64   `yaml:"chainId"`
 	BundleRelayURLs  []string `yaml:"bundleRelayUrls"`
@@ -54,7 +55,6 @@ const (
 	DefaultRecipeCacheBytes        int64  = 16 << 20
 	DefaultPollInterval                   = 15 * time.Second
 	DefaultOperationTimeout               = 30 * time.Second
-	DefaultHTTPTimeout                    = 15 * time.Second
 	DefaultStrategyInterval               = time.Minute
 	DefaultConfirmations           uint64 = 2
 	DefaultTransactionPollInterval        = 2 * time.Second
@@ -78,6 +78,10 @@ func Load(path string) (*Config, error) {
 	// Only operational endpoints are expanded. Secret-bearing provider configuration
 	// keeps environment variable names, never interpolated values.
 	cfg.Chain.RPCURL, err = expandEndpoint(cfg.Chain.RPCURL, "chain.rpcUrl")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Chain.BaseRPCURL, err = expandEndpoint(cfg.Chain.BaseRPCURL, "chain.baseRpcUrl")
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +137,12 @@ func (c *Config) Validate() error {
 	rpcURL, err := url.Parse(c.Chain.RPCURL)
 	if err != nil || rpcURL.Host == "" || (rpcURL.Scheme != "http" && rpcURL.Scheme != "https") {
 		return errors.New("RPC endpoint must be HTTP(S)")
+	}
+	if c.Chain.BaseRPCURL != "" {
+		baseURL, err := url.Parse(c.Chain.BaseRPCURL)
+		if c.Chain.ChainID != 1 || err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
+			return errors.New("chain.baseRpcUrl requires an HTTP(S) Base endpoint and Ethereum chainId 1")
+		}
 	}
 	if c.Signer.Address != "" {
 		if _, err := parse.Address(c.Signer.Address); err != nil {

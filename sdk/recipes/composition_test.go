@@ -47,3 +47,30 @@ func TestManagedTargetsKeepsBoundOutputTargets(t *testing.T) {
 		t.Fatalf("result binding changed composition: %v %v", targets, err)
 	}
 }
+
+func TestManagedTargetsInHomogeneousCycles(t *testing.T) {
+	tree := singleTree(t)
+	r := Recipe{Steps: [][]byte{manageStep(t, tree.Leaves[0].Hash, literal(1), nil)}}
+	valid, _, err := Assemble(r, tree, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := Multicall([][]byte{valid, valid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ManagedTargets(batch)
+	if err != nil || len(got) != 2 || got["cycle0/0:0"] != tree.Leaves[0].Target || got["cycle1/0:0"] != tree.Leaves[0].Target {
+		t.Fatal(got, err)
+	}
+	call := step(Call, pack(t, callArgs, testTarget, []byte{1, 2, 3, 4}, []*big.Int{}))
+	direct := executorABI.PackExecute(nil, [][]byte{call}, nil, nil)
+	malformed := executorABI.PackExecute(nil, r.Steps, nil, [][]byte{{1}})
+	noActions := executorABI.PackExecute(nil, r.Steps, nil, [][]byte{accountABI.PackManage(nil)[4:]})
+	nested, _ := Multicall([][]byte{malformed})
+	for _, bad := range [][]byte{valid[:3], batch[:4], direct, malformed, noActions, nested} {
+		if targets, err := ManagedTargets(bad); err == nil || len(targets) != 0 {
+			t.Fatal("unverifiable target published", targets, err)
+		}
+	}
+}

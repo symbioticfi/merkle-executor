@@ -21,6 +21,7 @@ import (
 
 type Provider struct {
 	chain provider.Reader
+	base  BaseReader
 	mu    sync.Mutex
 	hint  factoryHint
 }
@@ -31,37 +32,55 @@ type factoryHint struct {
 	count   uint64
 }
 type config struct {
-	Key      string
-	Factory  common.Address
-	Offset   int
-	Template hexutil.Bytes
+	Key         string
+	Factory     common.Address
+	Offset      int
+	Template    hexutil.Bytes
+	BaseManager common.Address
 }
 
 func NewAutomatic(deps provider.Deps) (keeper.Provider, error) {
+	return NewAutomaticWithBase(deps, nil)
+}
+
+// NewAutomaticWithBase adds Base request discovery for Ethereum portal claim recipes.
+func NewAutomaticWithBase(deps provider.Deps, base BaseReader) (keeper.Provider, error) {
 	if deps.Chain == nil {
 		return nil, errors.New("3F requires chain reader")
 	}
-	return &Provider{chain: deps.Chain}, nil
+	return &Provider{chain: deps.Chain, base: base}, nil
 }
 func derive(s provider.Snapshot, r recipes.Recipe, tree *recipes.Tree) (config, bool, error) {
 	actions, err := recipes.ManagedActions(r, tree)
 	if err != nil {
 		return config{}, false, err
 	}
+	if s.ChainID != nil && s.ChainID.Cmp(big.NewInt(1)) == 0 && len(r.Queries) == 0 && len(actions) == 4 &&
+		actions[0].Step == actions[3].Step && unconditional(actions[0]) && baseClaimAmountChecked(r, actions[0].Step) {
+		if manager, ok := baseClaimLayout(actions, s.Account); ok {
+			return config{Factory: baseFactory, BaseManager: manager}, true, nil
+		}
+	}
 	if len(r.Queries) != 0 || len(r.Steps) != 1 || len(actions) != 1 {
 		return config{}, false, nil
 	}
 	a := actions[0]
-	if a.Slot.Gate.Source != recipes.Literal || a.Slot.Gate.Value.Cmp(big.NewInt(1)) != 0 || len(a.Slot.Leaves) != 1 {
+	if !unconditional(a) || len(a.Slot.Leaves) != 1 {
 		return config{}, false, nil
 	}
 	f, at, ok := claimLayout(a, s.Account)
 	return config{Key: a.Key, Factory: f, Offset: at, Template: a.Leaf.Data}, ok, nil
 }
+func unconditional(a recipes.ManagedAction) bool {
+	return a.Slot.Gate.Source == recipes.Literal && a.Slot.Gate.Value.Cmp(big.NewInt(1)) == 0
+}
 func (*Provider) RecipeRequirements(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (keeper.RecipeRequirements, error) {
 	c, ok, err := derive(s, r, t)
 	if !ok || err != nil {
 		return keeper.RecipeRequirements{}, err
+	}
+	if c.BaseManager != (common.Address{}) {
+		return keeper.RecipeRequirements{Inputs: []uint{0, 1}}, nil
 	}
 	return keeper.RecipeRequirements{Actions: []string{c.Key}}, nil
 }
@@ -76,7 +95,18 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	if err := protocolio.Snapshot(s); err != nil {
 		return nil, err
 	}
-	count, err := p.count(ctx, s, c.Factory)
+	reader := p.chain
+	if c.BaseManager != (common.Address{}) {
+		if p.base == nil {
+			return nil, errors.New("Base 3F claims require chain.baseRpcUrl")
+		}
+		s, err = baseClaimSnapshot(ctx, p.base, s, c.BaseManager)
+		if err != nil {
+			return nil, err
+		}
+		reader = p.base
+	}
+	count, err := p.count(ctx, reader, s, c.Factory)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +121,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 		for i := start; i < end; i++ {
 			reads = append(reads, protocolio.ContractRead(requestAt(c.Factory, i), balanceData, s.BlockNumber, true))
 		}
-		balances, err := protocolio.ReadGroup(ctx, p.chain, reads...)
+		balances, err := protocolio.ReadGroup(ctx, reader, reads...)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +143,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 			owned = append(owned, address)
 			reads = append(reads, protocolio.ContractRead(address, readyData, s.BlockNumber, true))
 		}
-		ready, err := protocolio.ReadGroup(ctx, p.chain, reads...)
+		ready, err := protocolio.ReadGroup(ctx, reader, reads...)
 		if err != nil {
 			return nil, err
 		}
@@ -129,6 +159,28 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 			if !allowed {
 				continue
 			}
+			if c.BaseManager != (common.Address{}) {
+				asset, err := protocolio.CallData(ctx, reader, s, address, assetSelector)
+				if err != nil {
+					return nil, err
+				}
+				if len(asset) != 32 {
+					return nil, errors.New("invalid Base 3F asset response")
+				}
+				if !bytes.Equal(asset, common.LeftPadBytes(baseUSDC.Bytes(), 32)) {
+					continue
+				}
+				amount, err := quoteBaseRedemption(ctx, reader, s, address)
+				if err != nil {
+					return nil, err
+				}
+				if amount.Sign() > 0 {
+					outputs = append(outputs, provider.Output{Inputs: map[uint]string{
+						0: address.Big().String(), 1: amount.String(),
+					}})
+				}
+				continue
+			}
 			payload := bytes.Clone(c.Template)
 			copy(payload[c.Offset:c.Offset+32], common.LeftPadBytes(address.Bytes(), 32))
 			outputs = append(outputs, provider.Output{Actions: map[string]hexutil.Bytes{c.Key: payload}})
@@ -142,7 +194,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 func requestAt(f common.Address, index uint64) common.Address {
 	return crypto.CreateAddress(f, 7+3*index)
 }
-func (p *Provider) count(ctx context.Context, s provider.Snapshot, f common.Address) (count uint64, err error) {
+func (p *Provider) count(ctx context.Context, reader provider.Reader, s provider.Snapshot, f common.Address) (count uint64, err error) {
 	p.mu.Lock()
 	hint := p.hint
 	p.mu.Unlock()
@@ -157,7 +209,7 @@ func (p *Provider) count(ctx context.Context, s provider.Snapshot, f common.Addr
 	binding := factory.NewThreeFRequestsFactory()
 	exists := func(i uint64) (bool, error) {
 		data, _ := binding.TryPackIsRequest(requestAt(f, i))
-		raw, err := protocolio.CallData(ctx, p.chain, s, f, data)
+		raw, err := protocolio.CallData(ctx, reader, s, f, data)
 		if err != nil {
 			return false, err
 		}

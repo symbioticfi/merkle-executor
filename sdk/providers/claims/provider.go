@@ -20,6 +20,8 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
 
+var errUnsupportedEntitlement = errors.New("issuer does not support the asynchronous claim entitlement")
+
 var contractABI = nativeclaims.NewNativeClaims().GetABI()
 
 type Provider struct{ chain provider.Reader }
@@ -78,13 +80,23 @@ func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 	}
 	m, err := contractABI.MethodById(a.Leaf.Data[:4])
 	if err != nil {
-		return candidate{}, false, nil
+		m, err = mellowABI.MethodById(a.Leaf.Data[:4])
+		if err != nil {
+			return candidate{}, false, nil
+		}
 	}
 	name := m.RawName
 	if name == "claimWithdrawRequest" && len(m.Inputs) == 1 {
 		name = "claimWithdrawRequestForEpoch"
 	}
 	switch name {
+	case "claim":
+		if len(a.Leaf.Data) != mellowTimestampOffset+32 {
+			return candidate{}, false, errors.New("Mellow claim must contain one timestamp")
+		}
+		if err := a.Pinned(0, mellowTimestampOffset+28); err != nil {
+			return candidate{}, false, err
+		}
 	case "claimWithdrawal", "claimDepositRequest", "claimWithdrawRequestForEpoch", "claimWithdrawRequest", "claimInstantWithdrawRequest", "claimDepositEscrow", "claimRedeemEscrow", "claimCancelDepositRequest", "claimCancelRedeemRequest":
 	case "deposit", "mint", "withdraw", "redeem":
 		if err := a.Pinned(36, len(a.Leaf.Data)-36); err != nil {
@@ -99,6 +111,9 @@ func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 	args, err := m.Inputs.Unpack(a.Leaf.Data[4:])
 	if err != nil {
 		return candidate{}, false, err
+	}
+	if name == "claim" && len(args[1].([]uint32)) != 1 {
+		return candidate{}, false, errors.New("Mellow claim must contain one timestamp")
 	}
 	return candidate{a.Key, a.Leaf.Target, a.Leaf.Data, a.Leaf.DataMask, name, args}, true, nil
 }
@@ -122,7 +137,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	}
 	ids, ready, err := p.ready(ctx, s, c)
 	if err != nil {
-		if (c.method == "deposit" || c.method == "mint" || c.method == "withdraw" || c.method == "redeem") && isRevert(err) {
+		if errors.Is(err, errUnsupportedEntitlement) {
 			return []provider.Output{{}}, nil
 		}
 		return nil, err
@@ -138,10 +153,14 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	for _, id := range ids {
 		data := bytes.Clone(c.Data)
 		if id != nil {
-			if len(data) < 36 {
+			offset := 4
+			if c.method == "claim" {
+				offset = mellowTimestampOffset
+			}
+			if len(data) < offset+32 {
 				return nil, errors.New("claim argument exceeds calldata")
 			}
-			id.FillBytes(data[4:36])
+			id.FillBytes(data[offset : offset+32])
 		}
 		allowed := true
 		for i := range data {
@@ -184,7 +203,11 @@ func isRevert(err error) bool {
 }
 
 func (p *Provider) read(ctx context.Context, s provider.Snapshot, target common.Address, name string, args ...any) ([]any, error) {
-	data, err := contractABI.Pack(name, args...)
+	contract := contractABI
+	if name == "requestsOf" {
+		contract = mellowABI
+	}
+	data, err := contract.Pack(name, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +219,7 @@ func (p *Provider) read(ctx context.Context, s provider.Snapshot, target common.
 		}
 		return nil, diagnostic
 	}
-	out, err := contractABI.Unpack(name, raw)
+	out, err := contract.Unpack(name, raw)
 	if err != nil {
 		return nil, errors.Errorf("decode %s: %w", name, err)
 	}
@@ -221,6 +244,10 @@ func (p *Provider) ready(ctx context.Context, s provider.Snapshot, c candidate) 
 		}
 		amount, err := p.number(ctx, s, c.Target, entitlement, new(big.Int), s.Account)
 		if err != nil {
+			// Synchronous vaults share these action selectors and lack the entitlement getter.
+			if isRevert(err) {
+				return nil, false, errUnsupportedEntitlement
+			}
 			return nil, false, err
 		}
 		for _, arg := range c.args[1:] {
@@ -237,6 +264,8 @@ func (p *Provider) ready(ctx context.Context, s provider.Snapshot, c candidate) 
 			return nil, false, errors.Errorf("read %s: %w", getter, err)
 		}
 		return []*big.Int{amount}, amount.Sign() > 0, nil
+	case "claim":
+		return p.mellow(ctx, s, c)
 	case "claimWithdrawal":
 		return p.noon(ctx, s, c)
 	case "claimDepositRequest", "claimWithdrawRequestForEpoch":

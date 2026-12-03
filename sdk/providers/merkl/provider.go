@@ -2,9 +2,8 @@
 package merkl
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/hex"
 	"math/big"
 	"net/http"
 	"sort"
@@ -13,10 +12,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/go-errors/errors"
 
-	binding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
 	multicall "github.com/symbioticfi/merkle-executor/sdk/bindings/multicall3"
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
@@ -36,11 +33,15 @@ type Config struct {
 	ClaimableInputs []uint
 }
 
-type rewardSet map[common.Address]wire.MerklReward
+// The HTTP response owns the immutable reward rows for this preparation.
+type rewardSet struct {
+	rows  map[common.Address]*wire.MerklReward
+	pairs []proofPair // Used serially by the preparation that owns this inventory.
+}
 
 func (set rewardSet) tokens() []string {
-	tokens := make([]string, 0, len(set))
-	for token := range set {
+	tokens := make([]string, 0, len(set.rows))
+	for token := range set.rows {
 		tokens = append(tokens, token.Hex())
 	}
 	sort.Strings(tokens)
@@ -53,10 +54,10 @@ func rewards(ctx context.Context, client *protocolio.Client, account common.Addr
 	var v []wire.MerklEntry
 	_, e := client.JSON(ctx, http.MethodGet, "/v4/users/"+strings.ToLower(account.Hex())+"/rewards?chainId="+chainID.String(), nil, &v)
 	if e != nil {
-		return nil, e
+		return rewardSet{}, e
 	}
 	if v == nil {
-		return nil, errors.New("Merkl response must be a rewards array")
+		return rewardSet{}, errors.New("Merkl response must be a rewards array")
 	}
 	return indexRewards(v, chainID.Int64())
 }
@@ -65,34 +66,40 @@ func indexRewards(entries []wire.MerklEntry, chainID int64) (rewardSet, error) {
 	var selected rewardSet
 	for _, entry := range entries {
 		if entry.Chain.ID <= 0 || entry.Rewards == nil {
-			return nil, errors.New("Merkl malformed chain entry")
+			return rewardSet{}, errors.New("Merkl malformed chain entry")
 		}
 		if entry.Chain.ID != chainID {
 			continue
 		}
-		if selected != nil {
-			return nil, errors.New("Merkl response contains duplicate chain entries")
+		if selected.rows != nil {
+			return rewardSet{}, errors.New("Merkl response contains duplicate chain entries")
 		}
-		selected = make(rewardSet, len(entry.Rewards))
-		for _, reward := range entry.Rewards {
+		selected.rows = make(map[common.Address]*wire.MerklReward, len(entry.Rewards))
+		for i := range entry.Rewards {
+			reward := &entry.Rewards[i]
 			token, err := parse.Address(reward.Token.Address)
 			if err != nil {
-				return nil, errors.New("Merkl malformed token address")
+				return rewardSet{}, errors.New("Merkl malformed token address")
 			}
-			if _, duplicate := selected[token]; duplicate {
-				return nil, errors.New("Merkl duplicate reward token")
+			if _, duplicate := selected.rows[token]; duplicate {
+				return rewardSet{}, errors.New("Merkl duplicate reward token")
 			}
-			selected[token] = reward
+			selected.rows[token] = reward
 		}
 	}
 	// Pending rewards have no finalized leaf and must stay out of claim selection.
-	for token, reward := range selected {
+	depth := 0
+	for token, reward := range selected.rows {
+		depth = max(depth, len(reward.Proofs))
 		if reward.Amount != "0" || reward.Claimed != "0" || len(reward.Proofs) != 0 {
 			continue
 		}
 		if _, err := parse.Uint256(reward.Pending); err == nil && reward.Token.Decimals >= 0 && reward.Token.Decimals <= 255 {
-			delete(selected, token)
+			delete(selected.rows, token)
 		}
+	}
+	if len(selected.rows) > 1 && depth > 0 {
+		selected.pairs = make([]proofPair, min(depth, 64))
 	}
 	return selected, nil
 }
@@ -189,32 +196,35 @@ func (p *Provider) Prepare(ctx context.Context, s provider.Snapshot) (provider.O
 // prepareRewards returns the claim and its total cumulative-minus-claimed delta.
 func (p *Provider) prepareRewards(s provider.Snapshot, selected rewardSet, read func() ([]multicall.Multicall3Result, error)) (provider.Output, *big.Int, error) {
 	for _, token := range p.tokens {
-		if _, ok := selected[token]; !ok {
+		if _, ok := selected.rows[token]; !ok {
 			return provider.Output{}, nil, errAbsentReward
 		}
 	}
-	a := binding.NewMerklDistributor()
 	results, e := read()
 	if e != nil {
 		return provider.Output{}, nil, e
 	}
-	rootValue, e := a.UnpackGetMerkleRoot(results[0].ReturnData)
-	if e != nil {
+	if len(results) != 2+2*len(p.tokens) {
+		return provider.Output{}, nil, errors.New("Merkl aggregate result count mismatch")
+	}
+	rawRoot := results[0].ReturnData
+	if !getterWords(rawRoot, 1) {
 		return provider.Output{}, nil, errors.New("invalid Merkl effective root response")
 	}
-	root := common.Hash(rootValue)
+	root := common.Hash(rawRoot[:32])
 	if root == (common.Hash{}) {
 		return provider.Output{}, nil, errors.New("Merkl effective root is empty")
 	}
-	users := make([]common.Address, len(p.tokens))
-	amounts := make([]*big.Int, len(p.tokens))
-	proofs := make([][][32]byte, len(p.tokens))
+	claim, e := newClaimBuffer(s.Account, p.tokens, p.cfg.ProofCapacities, p.cfg.CalldataBytes)
+	if e != nil {
+		return provider.Output{}, nil, e
+	}
 	inputs := map[uint]string{}
 	var defaultRecipient common.Address
 	defaultLoaded := false
 	claimable := new(big.Int)
 	for i, t := range p.tokens {
-		reward := selected[t]
+		reward := selected.rows[t]
 		amount, e := parse.Uint256(reward.Amount)
 		if e != nil || amount.BitLen() > 208 {
 			return provider.Output{}, nil, errors.New("Merkl cumulative amount exceeds distributor uint208")
@@ -232,32 +242,30 @@ func (p *Provider) prepareRewards(s provider.Snapshot, selected rewardSet, read 
 		if len(reward.Proofs) > p.cfg.ProofCapacities[i] {
 			return provider.Output{}, nil, errors.New("Merkl proof does not fit approved proofCapacities layout")
 		}
-		for _, raw := range reward.Proofs {
-			h, e := protocolio.Hash(raw)
-			if e != nil {
-				return provider.Output{}, nil, e
-			}
-			proofs[i] = append(proofs[i], h)
+		proof := claim.fill(i, amount, len(reward.Proofs))
+		if e := fillVerifiedProof(s.Account, t, amount, reward.Proofs, proof, root, selected.pairs); e != nil {
+			return provider.Output{}, nil, e
 		}
-		if !VerifyProof(s.Account, t, amount, proofs[i], root) {
-			return provider.Output{}, nil, errors.New("Merkl proof does not match effective on-chain root")
-		}
-		claimedValue, e := a.UnpackClaimed(results[2+2*i].ReturnData)
-		if e != nil {
+		rawClaimed := results[2+2*i].ReturnData
+		if !getterWords(rawClaimed, 3) {
 			return provider.Output{}, nil, errors.New("invalid Merkl claimed amount response")
 		}
-		claimed := claimedValue.Amount
+		var claimed big.Int
+		if [32]byte(rawClaimed[:32]) != [32]byte{} {
+			claimed.SetBytes(rawClaimed[:32])
+		}
 		if claimed.Cmp(amount) > 0 {
 			return provider.Output{}, nil, errors.New("Merkl response older than on-chain claimed amount")
 		}
-		delta := new(big.Int).Sub(amount, claimed)
-		recipient, e := a.UnpackClaimRecipient(results[3+2*i].ReturnData)
+		// The cumulative amount is already in the immutable claim payload.
+		delta := amount.Sub(amount, &claimed)
+		recipient, e := getterRecipient(results[3+2*i].ReturnData)
 		if e != nil {
 			return provider.Output{}, nil, errors.New("invalid Merkl claim recipient response")
 		}
 		if recipient == (common.Address{}) {
 			if !defaultLoaded {
-				defaultRecipient, e = a.UnpackClaimRecipient(results[1].ReturnData)
+				defaultRecipient, e = getterRecipient(results[1].ReturnData)
 				if e != nil {
 					return provider.Output{}, nil, errors.New("invalid Merkl default claim recipient response")
 				}
@@ -269,45 +277,19 @@ func (p *Provider) prepareRewards(s provider.Snapshot, selected rewardSet, read 
 			return provider.Output{}, nil, errors.New("Merkl distributor would redirect rewards away from account")
 		}
 		claimable.Add(claimable, delta)
-		users[i] = s.Account
-		amounts[i] = amount
 		if len(p.cfg.ClaimableInputs) > 0 {
 			inputs[p.cfg.ClaimableInputs[i]] = delta.String()
 		}
 	}
-	reserved := make([][][32]byte, len(proofs))
-	for i, proof := range proofs {
-		reserved[i] = make([][32]byte, p.cfg.ProofCapacities[i])
-		copy(reserved[i], proof)
-	}
-	payload, e := a.TryPackClaim(users, p.tokens, amounts, reserved)
-	if e == nil {
-		proofArray := 4 + int(new(big.Int).SetBytes(payload[100:132]).Uint64())
-		for i, proof := range proofs {
-			relative := int(new(big.Int).SetBytes(payload[proofArray+32+32*i : proofArray+64+32*i]).Uint64())
-			big.NewInt(int64(len(proof))).FillBytes(payload[proofArray+32+relative : proofArray+64+relative])
-		}
-	}
-	if e != nil {
-		return provider.Output{}, nil, errors.New("encode Merkl claim")
-	}
-	if len(payload) != p.cfg.CalldataBytes {
-		return provider.Output{}, nil, errors.New("Merkl claim does not fit approved calldataBytes layout")
-	}
-	data, _ := json.Marshal(map[string]string{"root": root.Hex(), "tokens": strconv.Itoa(len(p.tokens)), "claimable": claimable.String()})
-	return provider.Output{Inputs: inputs, Actions: map[string]hexutil.Bytes{p.cfg.Action: payload}, Data: data}, claimable, nil
-}
-
-// VerifyProof mirrors Merkl's single keccak256(abi.encode(user,token,amount)) leaf and sorted pairs.
-func VerifyProof(user, token common.Address, amount *big.Int, proof [][32]byte, root common.Hash) bool {
-	h := crypto.Keccak256Hash(protocolio.AddressWord(user), protocolio.AddressWord(token), protocolio.Word(amount))
-	for _, sibling := range proof {
-		b := common.Hash(sibling)
-		if bytes.Compare(h[:], b[:]) < 0 {
-			h = crypto.Keccak256Hash(h[:], b[:])
-		} else {
-			h = crypto.Keccak256Hash(b[:], h[:])
-		}
-	}
-	return h == root
+	// All three fields are hexadecimal or decimal ASCII, including when the
+	// sum of multiple claim deltas exceeds uint256.
+	data := make([]byte, 0, 128)
+	data = append(data, `{"claimable":"`...)
+	data = claimable.Append(data, 10)
+	data = append(data, `","root":"0x`...)
+	data = hex.AppendEncode(data, root[:])
+	data = append(data, `","tokens":"`...)
+	data = strconv.AppendInt(data, int64(len(p.tokens)), 10)
+	data = append(data, '"', '}')
+	return provider.Output{Inputs: inputs, Actions: map[string]hexutil.Bytes{p.cfg.Action: claim.data}, Data: data}, claimable, nil
 }

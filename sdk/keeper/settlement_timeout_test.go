@@ -68,7 +68,7 @@ func TestRAMSettlementTimeoutDoesNotStarveOtherAccounts(t *testing.T) {
 			})
 			planner.plans["two"] = second
 			k.next = map[string]time.Time{}
-			k.halted = map[string]bool{}
+			k.reverts = map[string]int{}
 			k.settlements = map[string]*settlement{
 				"one": {plan: first, execution: confirmedResult().Execution, done: [][]bool{{false}}},
 			}
@@ -108,7 +108,7 @@ func TestRAMSettlementTimeoutPreservesParentCancellation(t *testing.T) {
 		return provider.Progress{}, ctx.Err()
 	})
 	k.next = map[string]time.Time{}
-	k.halted = map[string]bool{}
+	k.reverts = map[string]int{}
 	k.settlements = map[string]*settlement{
 		"one": {plan: first, execution: confirmedResult().Execution, done: [][]bool{{false}}},
 	}
@@ -138,7 +138,7 @@ func TestRAMPollTimeoutDoesNotStarveExternalSettlement(t *testing.T) {
 	second := planner.plans["two"]
 	k.active = &ExecutionPlan{To: second.Snapshot.Executor, Members: []PlanMember{{Name: "two", Plan: second}}}
 	k.next = map[string]time.Time{}
-	k.halted = map[string]bool{}
+	k.reverts = map[string]int{}
 	k.settlements = map[string]*settlement{
 		"one": {plan: first, execution: confirmedResult().Execution, done: [][]bool{{false}}},
 	}

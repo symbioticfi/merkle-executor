@@ -1,14 +1,12 @@
 package recipes
 
 import (
-	"bytes"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/go-errors/errors"
 	erc20 "github.com/symbioticfi/merkle-executor/sdk/bindings/erc20"
-	account "github.com/symbioticfi/merkle-executor/sdk/bindings/merkleaccount"
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 )
 
@@ -35,9 +33,23 @@ func Assemble(recipe Recipe, tree *Tree, inputs map[uint]string, actions map[str
 		return nil, nil, err
 	}
 	runtime := make([][]byte, len(inspection.Slots))
-	used := make(map[common.Hash]bool)
+	verified := make(map[common.Hash]*Leaf)
 	usedActions := make(map[string]bool)
 	var leaves []common.Hash
+	var previous permissionCheck
+	// A tree is supplied for this invocation. Verify each requested permission
+	// on first use; never retain verification across calls or mutable trees.
+	lookup := func(hash common.Hash) (*Leaf, error) {
+		if leaf := verified[hash]; leaf != nil {
+			return leaf, nil
+		}
+		leaf, err := tree.lookupAfter(hash, &previous)
+		if err == nil {
+			verified[hash] = leaf
+			leaves = append(leaves, hash)
+		}
+		return leaf, err
+	}
 	for _, slot := range inspection.Slots {
 		if skipped[slot.StepIndex] {
 			runtime[slot.Index] = []byte{}
@@ -46,19 +58,13 @@ func Assemble(recipe Recipe, tree *Tree, inputs map[uint]string, actions map[str
 		switch slot.Operation {
 		case Manage:
 			var payload []byte
-			payload, err = assembleManage(slot, tree, actions, usedActions)
+			payload, err = assembleManage(slot, lookup, actions, usedActions)
 			runtime[slot.Index] = payload
 		case Approve:
-			runtime[slot.Index], err = assembleApproval(slot, tree)
+			runtime[slot.Index], err = assembleApproval(slot, lookup)
 		}
 		if err != nil {
 			return nil, nil, errors.Errorf("step %d runtime: %w", slot.StepIndex, err)
-		}
-		for _, leaf := range slot.Leaves {
-			if !used[leaf] {
-				used[leaf] = true
-				leaves = append(leaves, leaf)
-			}
 		}
 	}
 	for key := range actions {
@@ -66,7 +72,7 @@ func Assemble(recipe Recipe, tree *Tree, inputs map[uint]string, actions map[str
 			return nil, nil, errors.Errorf("unused action replacement %q", key)
 		}
 	}
-	calldata, err := executorABI.TryPackExecute(recipe.Queries, recipe.Steps, numerical, runtime)
+	calldata, err := packExecution(recipe, numerical, runtime)
 	if err != nil {
 		return nil, nil, errors.Errorf("encode execute: %w", err)
 	}
@@ -96,9 +102,6 @@ func assembleInputs(required, allowed []uint, inputs map[uint]string) ([]*big.In
 		}
 	}
 	result := make([]*big.Int, size)
-	for i := range result {
-		result[i] = new(big.Int)
-	}
 	for index, text := range inputs {
 		value, err := parse.Uint256(text)
 		if err != nil {
@@ -109,41 +112,39 @@ func assembleInputs(required, allowed []uint, inputs map[uint]string) ([]*big.In
 	return result, nil
 }
 
-func assembleManage(slot RuntimeSlot, tree *Tree, replacements map[string]hexutil.Bytes, used map[string]bool) ([]byte, error) {
-	actions := make([]account.IMerkleAccountAction, len(slot.Leaves))
+func assembleManage(slot RuntimeSlot, lookup func(common.Hash) (*Leaf, error), replacements map[string]hexutil.Bytes, used map[string]bool) ([]byte, error) {
+	actions := make([]managedPayload, len(slot.Leaves))
 	for i, hash := range slot.Leaves {
-		leaf, err := tree.lookup(hash)
+		leaf, err := lookup(hash)
 		if err != nil {
 			return nil, err
 		}
 		if err = validateBindings(slot.Bindings[i], len(leaf.Data), func(Value) error { return nil }); err != nil {
 			return nil, err
 		}
-		data := bytes.Clone(leaf.Data)
+		actions[i] = managedPayload{leaf: leaf, data: leaf.Data}
+		if len(replacements) == 0 {
+			continue
+		}
 		key := actionKey(slot.StepIndex, i)
 		if replacement, ok := replacements[key]; ok {
-			if len(replacement) != len(data) {
+			if len(replacement) != len(leaf.Data) {
 				return nil, errors.Errorf("replacement %s changes calldata length", key)
 			}
 			for at, b := range replacement {
-				if (b^data[at]) & ^leaf.DataMask[at] != 0 {
+				if (b^leaf.Data[at]) & ^leaf.DataMask[at] != 0 {
 					return nil, errors.Errorf("replacement %s changes pinned calldata at byte %d", key, at)
 				}
 			}
-			data = bytes.Clone(replacement)
+			actions[i].data = replacement
 			used[key] = true
 		}
-		actions[i] = account.IMerkleAccountAction{Target: leaf.Target, Value: new(big.Int), Data: data, DataMask: bytes.Clone(leaf.DataMask), Proof: rawHashes(leaf.Proof)}
 	}
-	encoded, err := accountABI.TryPackManage(actions)
-	if err != nil {
-		return nil, errors.Errorf("encode managed actions: %w", err)
-	}
-	return encoded[4:], nil
+	return packManaged(actions)
 }
 
-func assembleApproval(slot RuntimeSlot, tree *Tree) ([]byte, error) {
-	leaf, err := tree.lookup(slot.Leaves[0])
+func assembleApproval(slot RuntimeSlot, lookup func(common.Hash) (*Leaf, error)) ([]byte, error) {
+	leaf, err := lookup(slot.Leaves[0])
 	if err != nil {
 		return nil, err
 	}

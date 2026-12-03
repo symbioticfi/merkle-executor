@@ -88,7 +88,9 @@ replacements use the same nonce. Shutdown drains admitted work before RPC closes
 An unknown consumed nonce retains ownership until its exact receipt is found. After a
 canonical successful receipt, native work finishes and optional external tasks
 continue with their original order identity. External tasks reserve their account.
-A confirmed reverted batch halts every selected executor until process restart.
+A confirmed reverted batch puts every selected executor on a backoff before it is tried
+again: the strategy interval (at least a minute), doubling with each consecutive revert up
+to an hour.
 
 Built-in integrations cover CoW orders, Liquid Lane consumer RFQ, Merkl proofs
 and standalone claims, native issuer and 3F standalone claims, and isolated Aave

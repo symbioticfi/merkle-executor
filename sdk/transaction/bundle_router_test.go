@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -215,5 +217,53 @@ func TestBuilderRegionsRankWarmProbesAndRaceTitan(t *testing.T) {
 		if ranked[0] != route.endpoints[3] || ranked[1] != route.endpoints[2] || delay != wantDelay {
 			t.Fatalf("unexpected warm %s route: %v, %v", route.name, ranked, delay)
 		}
+	}
+}
+
+func TestRelayRetryPolicyHonorsDefinitiveAndTransientResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, response, retryAfter string
+		wantDelay                  time.Duration
+	}{
+		{"bad signature", `{"error":{"code":-32000,"message":"invalid signature"}}`, "", 0},
+		{"invalid params", `{"error":{"code":-32602,"message":"retry later"}}`, "", 0},
+		{"rate limit code", `{"error":{"code":429}}`, "", time.Second},
+		{"rate limit message", `{"error":{"code":-32000,"message":"Rate Limit"}}`, "", time.Second},
+		{"stale parent", `{"error":{"code":-32000,"message":"unknown parent"}}`, "", 150 * time.Millisecond},
+		{"busy builder", `{"error":{"code":-32000,"message":"queue full"}}`, "", 250 * time.Millisecond},
+		{"unknown error", `{"error":{"code":-32000,"message":"other"}}`, "", 0},
+		{"retry after budget", `{"error":{"code":429}}`, "4", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, err := NewBundleRouter(1, []string{"https://builder.invalid"}, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var calls []time.Time
+				r.client.Transport = builderTestTransport(func(*http.Request) (*http.Response, error) {
+					calls = append(calls, time.Now())
+					body := tc.response
+					if len(calls) > 1 {
+						body = `{"jsonrpc":"2.0","id":1,"result":` + builderACK + `}`
+					}
+					header := make(http.Header)
+					if tc.retryAfter != "" {
+						header.Set("Retry-After", tc.retryAfter)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				ok := r.sendToRegion(t.Context(), "https://builder.invalid", "", []byte("{}"), false, false)
+				if tc.wantDelay == 0 {
+					if ok || len(calls) != 1 {
+						t.Fatalf("unexpected retry after final error: %v", calls)
+					}
+					return
+				}
+				if !ok || len(calls) != 2 || calls[1].Sub(calls[0]) != tc.wantDelay {
+					t.Fatalf("relay attempts %v, want one retry after %s", calls, tc.wantDelay)
+				}
+			})
+		})
 	}
 }

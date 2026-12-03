@@ -2,11 +2,13 @@ package keeper
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/go-errors/errors"
 	"github.com/go-logr/logr/funcr"
+	"github.com/symbioticfi/merkle-executor/sdk/provider"
 )
 
 type failedPreparation struct {
@@ -59,5 +61,34 @@ func TestPreparationFailuresAreAttributedOnlyToTheirOwner(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSimulateReportsIdleSchedulesAndCandidateFailures(t *testing.T) {
+	failure := errors.New("permission artifact unavailable")
+	mixed := errors.Errorf("preparation: %w", errors.Join(provider.ErrNotReady, failure))
+	for _, tc := range []struct {
+		name               string
+		planErr, memberErr error
+		outcomes           map[string]string
+		wantErr            bool
+	}{
+		{"idle schedule and failed candidate", provider.ErrNotReady, failure, map[string]string{"one": "idle", "two": "error"}, true},
+		{"wrapped mixed shared error", mixed, nil, map[string]string{}, true},
+		{"joined candidate error", provider.ErrNotReady, mixed, map[string]string{"one": "idle", "two": "error"}, true},
+		{"all idle", errors.Join(provider.ErrNotReady, errors.Errorf("candidate: %w", provider.ErrNotReady)), nil, map[string]string{"one": "idle", "two": "idle"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, planner, _ := runtimeHarness(t)
+			k.Mode = "simulate"
+			addRuntimeStrategy(t, k, planner, "two", 0x11, 0x21)
+			k.Planner = failedPreparation{Planning: planner, plan: ExecutionPlan{Failures: map[string]error{"two": tc.memberErr}}, err: tc.planErr}
+			outcomes := map[string]string{}
+			k.Observe = func(name, outcome string) { outcomes[name] = outcome }
+			err := k.Tick(t.Context())
+			if (err != nil) != tc.wantErr || errors.Is(err, failure) != tc.wantErr || !maps.Equal(outcomes, tc.outcomes) {
+				t.Fatalf("simulation outcome: err=%v outcomes=%v", err, outcomes)
+			}
+		})
 	}
 }

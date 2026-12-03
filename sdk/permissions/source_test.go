@@ -188,3 +188,22 @@ func TestSourceRejectsInvalidChainBeforeAnyIO(t *testing.T) {
 		})
 	}
 }
+
+func TestPermissionSourceConfiguration(t *testing.T) {
+	for _, endpoint := range []string{"file:///tree", "https://user@example.invalid", "https://example.invalid?token=test", "https://example.invalid#fragment"} {
+		if _, err := New(endpoint, nil, nil); err == nil || !strings.Contains(err.Error(), "curator.url") {
+			t.Fatalf("invalid curator endpoint returned %v", err)
+		}
+	}
+	if _, err := New("https://example.invalid", nil, nil); err == nil || !strings.Contains(err.Error(), "chain reader") {
+		t.Fatalf("missing chain reader returned %v", err)
+	}
+}
+
+func TestMetadataCallMustBelongToTheBundle(t *testing.T) {
+	only := common.HexToHash("0x01")
+	calls := []recipes.Leaf{{Hash: common.HexToHash("0x02")}}
+	if err := validateLeaves([]common.Hash{only}, only, calls); err == nil || !strings.Contains(err.Error(), "absent") {
+		t.Fatalf("unlisted metadata call returned %v", err)
+	}
+}

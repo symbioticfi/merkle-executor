@@ -82,6 +82,43 @@ func TestLookupBeyondThousandOrdersContinuesAcrossTicks(t *testing.T) {
 	}
 }
 
+func TestSavedOrderLookupRequiresAuthorizedTerms(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*wire.RfqOrder)
+	}{
+		{"another order", func(o *wire.RfqOrder) { o.OrderID = quoteID }},
+		{"another quote", func(o *wire.RfqOrder) { o.QuoteID = orderID }},
+		{"different nonce", func(o *wire.RfqOrder) { o.Nonce = "8" }},
+		{"input token", func(o *wire.RfqOrder) { o.Input.Token = o.Outputs[0].Token }},
+		{"input amount", func(o *wire.RfqOrder) { o.Input.Amount = "1001" }},
+		{"missing outputs", func(o *wire.RfqOrder) { o.Outputs = nil }},
+		{"output token", func(o *wire.RfqOrder) { o.Outputs[0].Token = o.Input.Token }},
+		{"below minimum", func(o *wire.RfqOrder) { o.Outputs[0].Amount = "899" }},
+		{"other recipient", func(o *wire.RfqOrder) { o.Outputs[0].Recipient = addr(5).Hex() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			out, s := h.authorized(t)
+			progress, err := out.Task.Advance(t.Context(), s)
+			if err != nil || progress.Reference != orderID || h.posts != 1 {
+				t.Fatal("order was not published", progress, err, h.posts)
+			}
+			h.order([32]byte{})
+			tc.change(&h.pages[0].Orders[0])
+			progress, err = out.Task.Advance(t.Context(), s)
+			if err == nil || progress.Done || h.posts != 1 || h.c.receiptReads != 0 {
+				t.Fatal("inconsistent order was accepted", progress, err, h.posts)
+			}
+			h.order([32]byte{})
+			progress, err = out.Task.Advance(t.Context(), s)
+			if err != nil || progress.Done || progress.Reference != orderID || progress.Outcome != "published" || h.lookups[len(h.lookups)-1].Get("orderId") != orderID || h.posts != 1 || h.quotes != 1 {
+				t.Fatal("corrected lookup did not recover the saved order", progress, err, h.posts, h.lookups)
+			}
+		})
+	}
+}
+
 func TestOrderTransactionHintSurvivesNextLookupTick(t *testing.T) {
 	h := newHarness(t)
 	out, s := h.authorized(t)

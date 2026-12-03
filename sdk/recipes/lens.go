@@ -32,6 +32,7 @@ func ResolveValues(ctx context.Context, reader provider.Reader, snapshot Snapsho
 // signed-value dependencies, replaying authenticated Manage/Approve/Call effects
 // before later reads. The full original execute validates the prepared witness.
 func ResolveValuesWithRuntime(ctx context.Context, reader provider.Reader, snapshot Snapshot, recipe Recipe, expressions []Value, runtime PrefixRuntime) (map[uint]*big.Int, error) {
+	runtime.AvailableInputs = nil // Declarations suffice for preflight. Resolution needs the actual provider inputs.
 	program, err := buildPrefix(recipe, expressions, runtime)
 	if err != nil {
 		return nil, err

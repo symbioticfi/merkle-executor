@@ -89,3 +89,38 @@ func TestPlanMemberRejectsDifferentDiscoveryAndSendExecutors(t *testing.T) {
 		t.Fatal("mismatched send target accepted")
 	}
 }
+
+func TestExecutionTransactionRejectsUnroutablePlans(t *testing.T) {
+	for _, mode := range []string{"empty", "zero caller", "empty name", "duplicate name", "zero executor", "mixed caller", "malformed calldata", "forwarded group", "forwarded wrong target", "unknown destination"} {
+		t.Run(mode, func(t *testing.T) {
+			_, _, _, batch := scaleFixture(t, 2)
+			switch mode {
+			case "empty":
+				batch.Members = nil
+			case "zero caller":
+				batch.Members[0].Plan.Snapshot.Caller = common.Address{}
+			case "empty name":
+				batch.Members[0].Name = ""
+			case "duplicate name":
+				batch.Members[1].Name = batch.Members[0].Name
+			case "zero executor":
+				batch.Members[0].Plan.Snapshot.Executor = common.Address{}
+			case "mixed caller":
+				batch.Members[1].Plan.Snapshot.Caller = common.Address{77}
+			case "malformed calldata":
+				batch.Members[1].Plan.Calldata = []byte{1}
+			case "forwarded group":
+				batch.Sender = common.Address{99}
+			case "forwarded wrong target":
+				batch.Members = batch.Members[:1]
+				batch.Sender = common.Address{99}
+				batch.To = batch.Members[0].Plan.Snapshot.Executor
+			case "unknown destination":
+				batch.To = common.Address{99}
+			}
+			if _, data, err := batch.Transaction(); err == nil || len(data) != 0 {
+				t.Fatalf("invalid envelope produced %d bytes: %v", len(data), err)
+			}
+		})
+	}
+}

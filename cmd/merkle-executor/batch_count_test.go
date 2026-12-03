@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"net/http"
@@ -10,14 +11,18 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/symbioticfi/merkle-executor/internal/config"
 	distributor "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
 	accountbinding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkleaccount"
 	multicall "github.com/symbioticfi/merkle-executor/sdk/bindings/multicall3"
@@ -98,6 +103,8 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 			values = []any{recipeHash}
 		case "recipeBlock":
 			values = []any{big.NewInt(11)}
+		case "adapter":
+			values = []any{target}
 		case "root":
 			values = []any{leaf.Hash}
 		case "hasRole":
@@ -125,6 +132,7 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 	simulationBlock := `"0xc"`
 	latestReads := 0
 	var mu sync.Mutex
+	var failNonce atomic.Bool
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -150,6 +158,12 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 		for i, q := range reqs {
 			var value any
 			switch q.Method {
+			case "eth_getTransactionCount":
+				if failNonce.Load() {
+					responses[i] = map[string]any{"jsonrpc": "2.0", "id": q.ID, "error": map[string]any{"code": -32001, "message": "unavailable"}}
+					continue
+				}
+				value = "0x0"
 			case "eth_chainId":
 				value = "0x1"
 			case "eth_getBlockByNumber":
@@ -213,7 +227,7 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, _ := json.Marshal(map[string]any{"root": leaf.Hash.Hex(), "leaves": []any{map[string]any{"hash": leaf.Hash.Hex(), "target": dist.Hex(), "value": "zero", "data": hexutil.Encode(claim), "dataMask": hexutil.Encode(leaf.DataMask), "proof": []string{}}}})
+	tree, _ := json.Marshal(map[string]any{"chainId": 1, "root": leaf.Hash.Hex(), "leaves": []any{map[string]any{"hash": leaf.Hash.Hex(), "target": dist.Hex(), "value": "zero", "data": hexutil.Encode(claim), "dataMask": hexutil.Encode(leaf.DataMask), "proof": []string{}}}})
 	path := filepath.Join(t.TempDir(), "tree.json")
 	if err := os.WriteFile(path, tree, 0600); err != nil {
 		t.Fatal(err)
@@ -269,6 +283,141 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 						t.Fatalf("Validate requests=%d arrays=%d methods=%d error=%v", gotRequests, gotArrays, gotMethods, err)
 					}
 				})
+			}
+		})
+	}
+	t.Run("host lifecycle", func(t *testing.T) {
+		mu.Lock()
+		advanceOnValidation = false
+		currentHead = 12
+		simulationBlock = `"0xc"`
+		mu.Unlock()
+		certificate := servicePermissionCertificate(t, tree, target, account)
+		hostMerklLifecycle(t, rpc.URL, endpoint, certificate, target, claim, &failNonce)
+	})
+}
+
+// Exercise host startup, the authenticated plan and shutdown against the same RPC fixture.
+func hostMerklLifecycle(t *testing.T, rpcURL string, rewards *url.URL, certificate []byte, target common.Address, claim []byte, failNonce *atomic.Bool) {
+	t.Helper()
+	curator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(certificate)
+	}))
+	defer curator.Close()
+	client := &http.Client{Transport: serviceRewriteTransport{host: "api.merkl.xyz", target: rewards}}
+	cfg := testCLIConfig("")
+	cfg.Chain.ChainID, cfg.Chain.RPCURL = 1, rpcURL
+	cfg.Curator.URL, cfg.Signer.Address = curator.URL, ""
+	cfg.Strategies = []string{target.Hex()}
+	path := writeCLIConfig(t, t.TempDir(), cfg)
+	var output bytes.Buffer
+	if err := planBotWithHTTP(t.Context(), path, &output, client); err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		To   common.Address
+		Plan keeper.ExecutionPlan
+	}
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil || decoded.To != target || len(decoded.Plan.Members) != 1 {
+		t.Fatalf("host plan target or membership: %s (%v)", output.String(), err)
+	}
+	actions := decoded.Plan.Members[0].Plan.Outputs
+	found := false
+	for _, outputs := range actions {
+		for _, out := range outputs {
+			found = found || bytes.Equal(out.Actions["0:0"], claim)
+		}
+	}
+	if !found {
+		t.Fatal("host plan lost the authenticated Merkl claim")
+	}
+
+	t.Run("redirected permissions", func(t *testing.T) {
+		var followed atomic.Int32
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			followed.Add(1)
+			_, _ = w.Write(certificate)
+		}))
+		defer other.Close()
+		redirect := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+		defer redirect.Close()
+		input := cfg
+		input.Curator.URL = redirect.URL
+		path := writeCLIConfig(t, t.TempDir(), input)
+		if out, err := executeCLI(t, "plan", "--config", path); err == nil || !strings.Contains(err.Error(), "307") || out != "" {
+			t.Fatalf("redirected certificate produced plan %q, error %v", out, err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		runService(t, ctx, path, "error", 1)
+		if n := followed.Load(); n != 0 {
+			t.Fatalf("forwarded %d permission requests to a redirected origin", n)
+		}
+	})
+
+	// Cancel while fetching permissions. The simulate loop must stop before any submission.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	visited := make(chan struct{})
+	var once sync.Once
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		once.Do(func() { close(visited); cancel() })
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unavailable.Close()
+	cfg.Curator.URL, cfg.Observability.Addr = unavailable.URL, "127.0.0.1:0"
+	path = writeCLIConfig(t, t.TempDir(), cfg)
+	if err := runBot(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-visited:
+	default:
+		t.Fatal("simulate stopped before fetching the active permissions")
+	}
+
+	// A send-mode startup initializes the local nonce, then must drain cleanly
+	// if the metrics listener cannot bind. No transaction can reach a relay.
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = "send"
+	cfg.Signer.Address = crypto.PubkeyToAddress(key.PublicKey).Hex()
+	t.Setenv(cfg.Signer.KeyEnv, hex.EncodeToString(crypto.FromECDSA(key)))
+	cfg.Chain.BundleRelayURLs = []string{rpcURL}
+	cfg.Observability.Addr = strings.TrimPrefix(curator.URL, "http://")
+	path = writeCLIConfig(t, t.TempDir(), cfg)
+	if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), "observability listener failed") {
+		t.Fatalf("send startup with occupied listener: %v", err)
+	}
+	t.Run("nonce unavailable", func(t *testing.T) {
+		failNonce.Store(true)
+		defer failNonce.Store(false)
+		if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), "initialize transaction manager") {
+			t.Fatalf("failed nonce initialization: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(*testing.T, *config.Config)
+		want   string
+	}{
+		{"missing signer", func(t *testing.T, cfg *config.Config) { t.Setenv(cfg.Signer.KeyEnv, "") }, "signer env variable is empty"},
+		{"incorrect signer", func(_ *testing.T, cfg *config.Config) { cfg.Signer.Address = target.Hex() }, "signer key does not match"},
+		{"missing relay identity", func(t *testing.T, cfg *config.Config) {
+			cfg.Chain.BundleAuthKeyEnv = "MERKLE_TEST_MISSING_RELAY_AUTH"
+			t.Setenv(cfg.Chain.BundleAuthKeyEnv, "")
+		}, "bundle authentication key"},
+		{"invalid relay URL", func(_ *testing.T, cfg *config.Config) { cfg.Chain.BundleRelayURLs = []string{"bad-relay"} }, "invalid bundle relay URL"},
+		{"disabled mainnet routes", func(_ *testing.T, cfg *config.Config) { cfg.Chain.BundleRelayURLs = []string{} }, "mainnet sending requires a bundle route"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := cfg
+			tc.mutate(t, &input)
+			path := writeCLIConfig(t, t.TempDir(), input)
+			if _, err := executeCLI(t, "run", "--config", path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("invalid send configuration: %v", err)
 			}
 		})
 	}

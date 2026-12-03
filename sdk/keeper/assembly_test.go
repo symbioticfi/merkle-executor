@@ -58,13 +58,19 @@ func TestProviderExecutionsUseNormalAssembly(t *testing.T) {
 		t.Fatalf("batch differs: %v", err)
 	}
 	saved, _ := json.Marshal(outputs)
-	for _, mode := range []string{"selector", "unowned", "missing input", "implicit repetition"} {
+	for _, mode := range []string{"selector", "unowned", "missing input", "implicit repetition", "conflicting input", "conflicting action", "oversized input"} {
 		t.Run(mode, func(t *testing.T) {
 			var changed [][]provider.Output
 			if err := json.Unmarshal(saved, &changed); err != nil {
 				t.Fatal(err)
 			}
 			switch mode {
+			case "oversized input":
+				changed[0][0].Inputs[recipes.MaxInputIndex+1] = "1"
+			case "conflicting input":
+				changed[1] = []provider.Output{{Inputs: map[uint]string{0: "1"}}, {}}
+			case "conflicting action":
+				changed[1] = []provider.Output{{Actions: map[string]hexutil.Bytes{"0:0": first}}, {}}
 			case "selector":
 				changed[0][1].Actions["0:0"][0] ^= 1
 			case "unowned":
@@ -95,7 +101,7 @@ func (p declaredProvider) PrepareRecipe(context.Context, provider.Snapshot, reci
 }
 
 func TestBuildPlanChecksEachProvidersDeclaredOutputKeys(t *testing.T) {
-	for _, mode := range []string{"declared", "wrong input owner", "wrong action owner", "undeclared later action"} {
+	for _, mode := range []string{"declared", "wrong input owner", "wrong action owner", "undeclared later action", "shared input", "shared action", "no output", "invalid skip"} {
 		t.Run(mode, func(t *testing.T) {
 			r, tree := mutableInputFixture(t)
 			s := recipes.Snapshot{Executor: common.Address{1}, Account: common.Address{2}, Caller: common.Address{3}, BlockNumber: 12, Root: tree.Root}
@@ -107,6 +113,18 @@ func TestBuildPlanChecksEachProvidersDeclaredOutputKeys(t *testing.T) {
 			other := declaredProvider{outputs: []provider.Output{{}}}
 			var want string
 			switch mode {
+			case "shared input":
+				other.requirements.Inputs = []uint{0}
+				want = "same recipe input"
+			case "shared action":
+				other.requirements.Actions = []string{"0:0"}
+				want = "same recipe action"
+			case "no output":
+				first.outputs = nil
+				want = "no execution outputs"
+			case "invalid skip":
+				first.outputs[0].SkipSteps = []uint{0, 0}
+				want = "duplicate skipped step"
 			case "wrong input owner":
 				first.outputs[0].Inputs = nil
 				other.outputs[0].Inputs = input

@@ -159,3 +159,41 @@ func TestConfirmedSnapshotToleratesTipReorgButVerifyRejectsWitnessFork(t *testin
 		t.Fatal("witness reorganized during verification accepted")
 	}
 }
+
+func TestSettlementGuardRejectsInvalidPinsAndReceipts(t *testing.T) {
+	for _, mode := range []string{"valid", "zero hash", "negative block", "missing witness", "different timestamp", "malformed receipt", "shallow head"} {
+		t.Run(mode, func(t *testing.T) {
+			chain := newConfirmationChain()
+			p := &Planner{Chain: chain, Confirmations: 2}
+			if mode == "shallow head" {
+				p.Confirmations = 13
+			}
+			execution := &provider.Execution{TxHash: common.Hash{7}, BlockNumber: big.NewInt(10), BlockHash: chain.canonical[10].Hash()}
+			snapshot, err := p.ConfirmedSnapshot(t.Context(), provider.Snapshot{Account: common.Address{2}, ChainID: big.NewInt(1), Execution: execution})
+			if mode == "shallow head" {
+				if err == nil {
+					t.Fatal("accepted insufficient confirmations")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "zero hash":
+				snapshot.BlockHash = common.Hash{}
+			case "negative block":
+				snapshot.BlockNumber = big.NewInt(-1)
+			case "missing witness":
+				delete(chain.canonical, 12)
+			case "different timestamp":
+				snapshot.Timestamp++
+			case "malformed receipt":
+				execution.TxHash = common.Hash{}
+			}
+			if err := p.VerifyConfirmedSnapshot(t.Context(), snapshot); (err == nil) != (mode == "valid") {
+				t.Fatalf("unexpected confirmation outcome: %v", err)
+			}
+		})
+	}
+}

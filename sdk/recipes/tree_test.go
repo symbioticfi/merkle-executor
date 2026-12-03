@@ -3,6 +3,9 @@ package recipes
 import (
 	"encoding/json"
 	"math/big"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -55,6 +58,11 @@ func TestTreeRejectsEveryInvalidLeaf(t *testing.T) {
 		"overflow native value": func(d, l map[string]any) { l["value"] = new(big.Int).Lsh(big.NewInt(1), 96).String() },
 		"two formats":           func(d, l map[string]any) { d["leaves"] = d["calls"] },
 		"bad chain":             func(d, l map[string]any) { d["chainId"] = 0 },
+		"short leaf hash":       func(d, l map[string]any) { l["hash"] = "0x01" },
+		"malformed target":      func(d, l map[string]any) { l["target"] = "unknown" },
+		"malformed calldata":    func(d, l map[string]any) { l["data"] = "0xz" },
+		"malformed mask":        func(d, l map[string]any) { l["dataMask"] = "0xz" },
+		"malformed proof word":  func(d, l map[string]any) { l["proof"] = []string{"0x0"} },
 		"bad account":           func(d, l map[string]any) { d["account"] = "0x01" },
 	}
 	for name, mutate := range cases {
@@ -100,5 +108,76 @@ func TestTreeAcceptsUnusedPayableMarkerWithoutAllowingNativeExecution(t *testing
 	}
 	if _, err = tree.lookup(payable.Hash); err == nil || err.Error() != "recipe managed actions cannot carry native value" {
 		t.Fatalf("payable selection must remain rejected: %v", err)
+	}
+}
+
+func TestSiblingVerificationChecksTheEntireProofAndLeaf(t *testing.T) {
+	first := Leaf{Target: common.Address{1}, Value: new(big.Int), Data: []byte{0xa0}, DataMask: []byte{0x0f}}
+	second := Leaf{Target: common.Address{2}, Value: new(big.Int), Data: []byte{0xbf}, DataMask: []byte{0x0f}}
+	first.Hash, _ = HashLeaf(first)
+	second.Hash, _ = HashLeaf(second)
+	upper := common.Hash{3}
+	first.Proof = []common.Hash{second.Hash, upper}
+	second.Proof = []common.Hash{first.Hash, upper}
+	root := hashPair(hashPair(first.Hash, second.Hash), upper)
+	for _, tc := range []struct {
+		name   string
+		change func(*Leaf)
+	}{
+		{"changed sibling", func(l *Leaf) { l.Proof[0][0] ^= 1 }},
+		{"changed suffix", func(l *Leaf) { l.Proof[1][0] ^= 1 }},
+		{"short suffix", func(l *Leaf) { l.Proof = l.Proof[:1] }},
+		{"long suffix", func(l *Leaf) { l.Proof = append(l.Proof, common.Hash{}) }},
+		{"changed pinned data", func(l *Leaf) { l.Data = []byte{0xcf} }},
+		{"changed mask", func(l *Leaf) { l.DataMask = []byte{0x1f} }},
+		{"nonzero value", func(l *Leaf) { l.Value = big.NewInt(1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := &Tree{Root: root, Leaves: []Leaf{first, second}}
+			var previous permissionCheck
+			if _, err := tree.lookupAfter(first.Hash, &previous); err != nil {
+				t.Fatal(err)
+			}
+			tree.Leaves[1].Proof = slices.Clone(second.Proof)
+			tc.change(&tree.Leaves[1])
+			if _, err := tree.lookupAfter(second.Hash, &previous); err == nil {
+				t.Fatal("accepted altered sibling permission")
+			}
+			tree.Leaves[1] = second
+			if _, err := tree.lookupAfter(second.Hash, &previous); err != nil {
+				t.Fatal("failed verification affected the next valid sibling", err)
+			}
+		})
+	}
+}
+
+func TestTreeInputFailures(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{dir, filepath.Join(dir, "missing.json")} {
+		if tree, err := LoadTree(name); err == nil || tree != nil {
+			t.Fatal("unreadable tree", name, err)
+		}
+	}
+	oversized := filepath.Join(dir, "oversized.json")
+	if err := os.WriteFile(oversized, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(oversized, (64<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTree(oversized); err == nil || err.Error() != "tree exceeds 64 MiB" {
+		t.Fatal("oversized tree was not rejected before decoding", err)
+	}
+	if tree, err := DecodeTree([]byte("{")); err == nil || tree != nil {
+		t.Fatal("malformed document accepted")
+	}
+	var tree *Tree
+	if _, err := tree.lookup(common.Hash{}); err == nil {
+		t.Fatal("missing tree accepted")
+	}
+	tree = singleTree(t)
+	tree.Leaves[0].Value = nil
+	if _, err := tree.lookup(tree.Leaves[0].Hash); err == nil {
+		t.Fatal("unverified native value accepted")
 	}
 }

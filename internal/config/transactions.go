@@ -1,13 +1,12 @@
 package config
 
 import (
-	"math"
 	"strconv"
 	"strings"
 
 	"github.com/go-errors/errors"
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // TxManager exposes deployment transaction budgets.
@@ -25,7 +24,7 @@ func (c *TxManager) UnmarshalYAML(node *yaml.Node) error {
 		switch key.Value {
 		case "maxFeeGwei":
 		case "maxGas":
-			// yaml.v3 otherwise truncates fractional numbers and can round overflow.
+			// Enforce integer syntax before decoding so fractions and overflow fail.
 			if value.Kind == yaml.AliasNode {
 				value = value.Alias
 			}
@@ -44,8 +43,12 @@ func (c *TxManager) UnmarshalYAML(node *yaml.Node) error {
 }
 
 func (c TxManager) validate(required bool) error {
-	if c.MaxFeeGwei < 0 || required && c.MaxFeeGwei == 0 || math.IsNaN(c.MaxFeeGwei) || math.IsInf(c.MaxFeeGwei, 0) {
-		return errors.New("txManager.maxFeeGwei must be finite and positive")
+	if required && c.MaxFeeGwei == 0 {
+		return errors.New("txManager.maxFeeGwei must be positive in send mode")
+	}
+	_, err := c.SenderConfig().FeeLimitWei()
+	if err != nil {
+		return errors.Errorf("txManager.maxFeeGwei: %w", err)
 	}
 	return nil
 }

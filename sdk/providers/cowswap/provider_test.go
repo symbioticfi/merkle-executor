@@ -71,6 +71,15 @@ func TestCoWViemDigestAndUIDGolden(t *testing.T) {
 	}
 }
 func TestAmbiguousPostReconcilesAcrossTicksAndRequiresConfirmedFill(t *testing.T) {
+	for _, postStatus := range []int{http.StatusBadGateway, http.StatusCreated} {
+		t.Run(http.StatusText(postStatus), func(t *testing.T) {
+			testReconcileAmbiguousPost(t, postStatus)
+		})
+	}
+}
+
+func testReconcileAmbiguousPost(t *testing.T, postStatus int) {
+	t.Helper()
 	account := addr(3)
 	domain := protocolio.Domain("Gnosis Protocol", "v2", big.NewInt(1), addr(4))
 	posts, gets, quotes := 0, 0, 0
@@ -111,8 +120,8 @@ func TestAmbiguousPostReconcilesAcrossTicksAndRequiresConfirmedFill(t *testing.T
 				t.Error("POST omitted prepared full appData/hash/quote identity")
 			}
 			exists = true
-			w.WriteHeader(502)
-			_, _ = w.Write([]byte("private backend response"))
+			w.WriteHeader(postStatus)
+			_, _ = w.Write([]byte(`"truncated UID`))
 		case strings.HasPrefix(r.URL.Path, "/api/v1/orders/"):
 			gets++
 			if !exists {
@@ -181,34 +190,47 @@ func TestAmbiguousPostReconcilesAcrossTicksAndRequiresConfirmedFill(t *testing.T
 	var d prepared
 	_ = json.Unmarshal(out.Data, &d)
 	uid = d.UID
-	if _, e = p.advance(context.Background(), snap, d); e == nil {
+	signABI := ab.NewMerkleAccount().GetABI()
+	args, err := signABI.Methods["sign"].Inputs.Unpack(out.Actions[cfg.Action][4:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := signABI.Events["Sign"]
+	data, err := event.Inputs.NonIndexed().Pack(args[1], args[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := common.HexToHash("0xaa")
+	log := types.Log{Address: account, Topics: []common.Hash{event.ID, d.Digest, domain}, Data: data, TxHash: tx, BlockNumber: 12, BlockHash: snap.BlockHash}
+	snap.Execution = &provider.Execution{TxHash: tx, BlockNumber: snap.BlockNumber, BlockHash: snap.BlockHash, Logs: []types.Log{log}}
+	if _, e = out.Task.Advance(t.Context(), snap); e == nil {
 		t.Fatal("pre-authorization snapshot accepted")
 	}
 	snap.BlockNumber = big.NewInt(13)
 	snap.BlockHash = testHeader(snap.BlockNumber).Hash()
-	if _, e = p.advance(context.Background(), snap, d); e == nil || posts != 0 {
+	if _, e = out.Task.Advance(t.Context(), snap); e == nil || posts != 0 {
 		t.Fatal("unapproved digest posted")
 	}
 	approved = true
 	gets = 0
-	result, e := p.advance(context.Background(), snap, d)
-	if e != nil || result.Done || posts != 1 {
+	result, e := out.Task.Advance(t.Context(), snap)
+	if e != nil || result.Done || result.Reference != uid || posts != 1 {
 		t.Fatalf("ambiguous post not retained: %+v %v", result, e)
 	}
-	result, e = p.advance(context.Background(), snap, d)
-	if e != nil || result.Done || posts != 1 || gets != 2 {
+	result, e = out.Task.Advance(t.Context(), snap)
+	if e != nil || result.Done || result.Reference != uid || posts != 1 || gets != 2 {
 		t.Fatalf("next tick duplicated or lost order: %+v %v, posts=%d gets=%d", result, e, posts, gets)
 	}
 	if quotes != 1 {
 		t.Fatal("settlement obtained a fresh quote")
 	}
 	status = "fulfilled"
-	result, e = p.advance(context.Background(), snap, d)
+	result, e = out.Task.Advance(t.Context(), snap)
 	if e != nil || result.Done {
 		t.Fatal("API fulfilled accepted without confirmed on-chain fill")
 	}
 	filled = big.NewInt(1000)
-	result, e = p.advance(context.Background(), snap, d)
+	result, e = out.Task.Advance(t.Context(), snap)
 	if e != nil || !result.Done || result.Outcome != "settled" {
 		t.Fatalf("confirmed full fill not complete: %+v %v", result, e)
 	}
@@ -216,7 +238,7 @@ func TestAmbiguousPostReconcilesAcrossTicksAndRequiresConfirmedFill(t *testing.T
 	snap.BlockNumber = big.NewInt(14)
 	snap.Timestamp = 2000
 	snap.BlockHash = testHeader(snap.BlockNumber).Hash()
-	result, e = p.advance(context.Background(), snap, d)
+	result, e = out.Task.Advance(t.Context(), snap)
 	if e != nil || !result.Done || result.Outcome != "expired" {
 		t.Fatalf("confirmed expiry did not finish as expired: %+v %v", result, e)
 	}
@@ -224,8 +246,33 @@ func TestAmbiguousPostReconcilesAcrossTicksAndRequiresConfirmedFill(t *testing.T
 	snap.Timestamp = 1000
 	snap.BlockHash = testHeader(snap.BlockNumber).Hash()
 	filled = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
-	result, e = p.advance(context.Background(), snap, d)
+	result, e = out.Task.Advance(t.Context(), snap)
 	if e == nil || result.Done {
 		t.Fatal("invalidation sentinel marked fulfilled")
+	}
+}
+
+func TestEncodeOrderFieldBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*wire.CowOrder)
+	}{
+		{"sell token", func(o *wire.CowOrder) { o.SellToken = "" }},
+		{"buy token", func(o *wire.CowOrder) { o.BuyToken = "" }},
+		{"receiver", func(o *wire.CowOrder) { o.Receiver = "" }},
+		{"sell amount", func(o *wire.CowOrder) { o.SellAmount = "-1" }},
+		{"buy amount", func(o *wire.CowOrder) { o.BuyAmount = "-1" }},
+		{"fee", func(o *wire.CowOrder) { o.FeeAmount = "-1" }},
+		{"app data", func(o *wire.CowOrder) { o.AppData = "0x1234" }},
+		{"negative expiry", func(o *wire.CowOrder) { o.ValidTo = -1 }},
+		{"overflowing expiry", func(o *wire.CowOrder) { o.ValidTo = 1 << 32 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			order := sampleOrder()
+			tc.change(&order)
+			if encoded, err := EncodeOrder(order); err == nil || encoded != nil {
+				t.Fatalf("invalid order produced %x (%v)", encoded, err)
+			}
+		})
 	}
 }

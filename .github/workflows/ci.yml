@@ -11,14 +11,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # pin@v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # pin@v7.1.0
         with:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: '**/go.sum'
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # pin@v1.9.2
         with:
-          version: v1.9.0
+          version: v1.10.1
       - run: make check
       - run: make generate && git diff --exit-code -- sdk/bindings sdk/protocoltypes sdk/recipes/lens sdk/providers/aave/lens
       - run: make integration

@@ -48,7 +48,8 @@ type Keeper struct {
 	group       []executionOwner
 	settlements map[string]*settlement
 	next        map[string]time.Time
-	halted      map[string]bool
+	// reverts counts each strategy's consecutive reverted transactions.
+	reverts map[string]int
 }
 
 // Pending reports process-owned transaction or external settlement work.
@@ -78,6 +79,12 @@ func (k *Keeper) Tick(ctx context.Context) error {
 		operation, cancel := context.WithTimeout(ctx, k.OperationTimeout)
 		defer cancel()
 		plan, err := k.Planner.PrepareExecution(operation, k.Strategies)
+		idle := onlyNotReady(err)
+		if idle {
+			// An idle schedule has no envelope. Its individual candidate errors
+			// still need to reach the host, including errors joined with idle.
+			err = nil
+		}
 		var failures []error
 		selected := make(map[string]bool, len(plan.Members))
 		for _, member := range plan.Members {
@@ -89,19 +96,16 @@ func (k *Keeper) Tick(ctx context.Context) error {
 			switch {
 			case failure != nil:
 				k.observe(name, failure)
-				if !errors.Is(err, failure) {
+				if !errors.Is(err, failure) && !onlyNotReady(failure) {
 					failures = append(failures, failure)
 				}
+			case idle:
+				k.observe(name, provider.ErrNotReady)
 			case err == nil && selected[name]:
 				k.observe(name, nil)
-			case errors.Is(err, provider.ErrNotReady):
-				k.observe(name, err)
 			}
 		}
-		if errors.Is(err, provider.ErrNotReady) {
-			return nil
-		}
-		if err == nil {
+		if err == nil && !idle {
 			k.Log.Info("execution simulation succeeded", "executors", len(plan.Members))
 		}
 		return errors.Join(append(failures, err)...)
@@ -111,7 +115,7 @@ func (k *Keeper) Tick(ctx context.Context) error {
 	}
 	if k.next == nil {
 		k.next = map[string]time.Time{}
-		k.halted = map[string]bool{}
+		k.reverts = map[string]int{}
 		k.settlements = map[string]*settlement{}
 	}
 	return k.drain(ctx)
@@ -166,7 +170,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 					delete(k.settlements, strategy.Config.Name)
 					k.next[strategy.Config.Name] = time.Now().Add(strategy.Config.Interval)
 					k.observe(strategy.Config.Name, nil)
-				} else if !errors.Is(err, provider.ErrNotReady) {
+				} else if !onlyNotReady(err) {
 					failures = append(failures, err)
 					k.observe(strategy.Config.Name, err)
 				}
@@ -181,7 +185,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 		}
 		var candidates []Strategy
 		for _, strategy := range k.Strategies {
-			if !visited[strategy.Config.Name] && !k.halted[strategy.Config.Name] && !reserved[common.HexToAddress(strategy.Config.Account)] && !time.Now().Before(k.next[strategy.Config.Name]) {
+			if !visited[strategy.Config.Name] && !reserved[common.HexToAddress(strategy.Config.Account)] && !time.Now().Before(k.next[strategy.Config.Name]) {
 				candidates = append(candidates, strategy)
 			}
 		}
@@ -190,7 +194,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 		}
 		plan, err := k.prepareAndSubmit(ctx, candidates)
 		if plan == nil {
-			if errors.Is(err, provider.ErrNotReady) {
+			if onlyNotReady(err) {
 				for _, strategy := range candidates {
 					k.observe(strategy.Config.Name, err)
 				}
@@ -269,10 +273,12 @@ func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.Execution
 	var evidence *provider.Execution
 	for _, member := range plan.Members {
 		if result.Reverted {
-			k.halted[member.Name] = true
+			k.reverts[member.Name]++
+			k.next[member.Name] = time.Now().Add(revertBackoff(k.interval(member.Name), k.reverts[member.Name]))
 			k.observe(member.Name, errors.New("execution reverted"))
 			continue
 		}
+		delete(k.reverts, member.Name)
 		work := &settlement{plan: member.Plan, done: make([][]bool, len(member.Plan.Outputs))}
 		for i, group := range member.Plan.Outputs {
 			for _, out := range group {
@@ -290,9 +296,34 @@ func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.Execution
 		k.settlements[member.Name] = work
 	}
 	if result.Reverted {
-		return true, errors.New("executor transaction reverted; selected executors halted for this process")
+		return true, errors.New("executor transaction reverted; selected executors retry after a backoff")
 	}
 	return true, nil
+}
+
+// A revert after a passing simulation usually means state moved before inclusion, so the
+// strategy is retried. The delay doubles with each consecutive revert so a recipe that keeps
+// reverting cannot spend gas every interval.
+const (
+	minRevertBackoff = time.Minute
+	maxRevertBackoff = time.Hour
+)
+
+func revertBackoff(interval time.Duration, reverts int) time.Duration {
+	delay := max(interval, minRevertBackoff)
+	for i := 1; i < reverts && delay < maxRevertBackoff; i++ {
+		delay *= 2
+	}
+	return min(delay, maxRevertBackoff)
+}
+
+func (k *Keeper) interval(name string) time.Duration {
+	for _, strategy := range k.Strategies {
+		if strategy.Config.Name == name {
+			return strategy.Config.Interval
+		}
+	}
+	return 0
 }
 
 func (k *Keeper) advance(ctx context.Context, work *settlement) error {
@@ -333,9 +364,26 @@ func (k *Keeper) advance(ctx context.Context, work *settlement) error {
 	return nil
 }
 
+// Wrapped idle errors are normal scheduling outcomes. A joined error can also
+// contain an independent failure that must reach the observer and host.
+func onlyNotReady(err error) bool {
+	if !errors.Is(err, provider.ErrNotReady) {
+		return false
+	}
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		for _, cause := range joined.Unwrap() {
+			if !onlyNotReady(cause) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (k *Keeper) observe(name string, err error) {
 	outcome := "ok"
-	if errors.Is(err, provider.ErrNotReady) {
+	if onlyNotReady(err) {
 		outcome = "idle"
 	} else if err != nil {
 		outcome = "error"

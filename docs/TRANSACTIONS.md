@@ -17,8 +17,9 @@ facts from that evidence; an error alone never proves a signed call did not land
 
 Recipe keepers use `manager.Sender(name)`, a `Submit`/`Poll`/`Busy` view of the
 same worker. The keeper retains its immutable plan while the sender ticket is
-busy. A canonical receipt authorizes settlement; a canonical revert halts the
-selected recipe members. If an older owned call wins the same nonce, the newer
+busy. A canonical receipt authorizes settlement; a canonical revert puts the
+selected recipe members on a doubling backoff (interval or one minute, up to an hour)
+before they are prepared again. If an older owned call wins the same nonce, the newer
 plan is discarded without settlement and must be freshly prepared.
 
 ## Deadline-aware batches
