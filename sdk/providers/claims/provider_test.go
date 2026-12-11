@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-errors/errors"
+	"github.com/symbioticfi/merkle-executor/sdk/bindings/iris"
 	"github.com/symbioticfi/merkle-executor/sdk/bindings/nativeclaims"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 	"github.com/symbioticfi/merkle-executor/sdk/provider"
@@ -645,6 +646,36 @@ func TestClaimReadsRejectIncompleteGetterArguments(t *testing.T) {
 	}
 }
 
+func TestAutomaticRoutesIrisProceeds(t *testing.T) {
+	s, r, tree := fixture(t, "claim", common.HexToAddress("0xa1"), []uint32{0})
+	leaf := &tree.Leaves[0]
+	leaf.Target = common.HexToAddress("0x77310475712D7a127D694B3e9D186d9f4a423bd9")
+	leaf.Data = iris.NewIris().PackClaim(common.Address{}, new(big.Int), s.Account, s.Account)
+	leaf.DataMask = make([]byte, len(leaf.Data))
+	for i := 4; i < 68; i++ {
+		leaf.DataMask[i] = 255
+	}
+	original := leaf.Hash
+	var err error
+	leaf.Hash, err = recipes.HashLeaf(*leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree.Root = leaf.Hash
+	r.Steps[0] = bytes.ReplaceAll(r.Steps[0], original[:], leaf.Hash[:])
+	p, err := NewAutomatic(provider.Deps{Chain: &chain{t: t}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := p.RecipeRequirements(s, r, tree)
+	if err != nil || len(req.Inputs) != 0 || len(req.Actions) != 1 || req.Actions[0] != "0:0" {
+		t.Fatalf("Iris claim ownership: %+v, %v", req, err)
+	}
+	if _, err := p.PrepareRecipe(t.Context(), s, r, tree, nil); err == nil || !strings.Contains(err.Error(), "Iris claims require a pinned contract nonce reader") {
+		t.Fatalf("automatic claim did not use the Iris loan scan: %v", err)
+	}
+}
+
 func TestMellowClaimsOnlyFundedTimestamps(t *testing.T) {
 	account := common.HexToAddress("0xa1")
 	s, r, tree := fixture(t, "claim", account, []uint32{0})
@@ -654,7 +685,10 @@ func TestMellowClaimsOnlyFundedTimestamps(t *testing.T) {
 	}
 	requests[16].IsClaimable = true
 	chain := &chain{t: t, mellowRequests: requests}
-	p := &Provider{chain}
+	p, err := NewAutomatic(provider.Deps{Chain: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err := p.PrepareRecipe(context.Background(), s, r, tree, nil)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("expected one funded claim, got %d: %v", len(out), err)

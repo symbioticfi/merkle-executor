@@ -79,13 +79,14 @@ type chainFixture struct {
 	snapshot   provider.Snapshot
 	positions  int
 	allSettled bool
+	unsettled  func(*binding.Struct1)
 }
 
 func (c *chainFixture) NonceAt(_ context.Context, account common.Address, block *big.Int) (uint64, error) {
 	if account != mainnetCore || block.Cmp(c.snapshot.BlockNumber) != 0 {
 		c.t.Fatal("Iris discovery is not pinned to the core and the recipe block")
 	}
-	return 5, nil
+	return 6, nil
 }
 
 func (c *chainFixture) CallContract(_ context.Context, call ethereum.CallMsg, block *big.Int) ([]byte, error) {
@@ -105,7 +106,11 @@ func (c *chainFixture) CallContract(_ context.Context, call ethereum.CallMsg, bl
 		if pod == crypto.CreateAddress(mainnetCore, 3) {
 			owner = foreign
 		}
-		return method.Outputs.Pack(binding.Struct0{Borrower: foreign, Solver: owner, VenueBitmap: z})
+		debt, collateral := common.Address{19: 2}, common.Address{19: 1}
+		if owner == foreign {
+			debt = common.Address{19: 3}
+		}
+		return method.Outputs.Pack(binding.Struct0{Borrower: foreign, Solver: owner, DebtToken: debt, CollateralToken: collateral, VenueBitmap: z})
 	}
 
 	c.positions++
@@ -117,13 +122,19 @@ func (c *chainFixture) CallContract(_ context.Context, call ethereum.CallMsg, bl
 		Surplus: z, LastUpdate: 1}
 	switch pod {
 	case crypto.CreateAddress(mainnetCore, 1):
-		position.Debt = big.NewInt(50)
+		if c.unsettled != nil {
+			c.unsettled(&position)
+		} else {
+			position.Surplus = big.NewInt(50)
+		}
 	case crypto.CreateAddress(mainnetCore, 2):
 		if c.allSettled {
 			position.Bond = z
 		}
 	case crypto.CreateAddress(mainnetCore, 4):
 		position.Bond = z
+	case crypto.CreateAddress(mainnetCore, 5):
+		position.BondRequirement = big.NewInt(1)
 	default:
 		c.t.Fatal("read an unexpected Iris pod")
 	}
@@ -132,26 +143,43 @@ func (c *chainFixture) CallContract(_ context.Context, call ethereum.CallMsg, bl
 
 func TestSuppliesFinishedOwnedPodWithBond(t *testing.T) {
 	s, recipe, tree := claimFixture(t)
-	chain := &chainFixture{t: t, snapshot: s}
-	p, err := NewAutomatic(provider.Deps{Chain: chain})
-	if err != nil {
-		t.Fatal(err)
-	}
-	outputs, err := p.PrepareRecipe(t.Context(), s, recipe, tree, nil)
-	if err != nil || len(outputs) != 1 || chain.positions != 3 {
-		t.Fatalf("Iris claim discovery = %v, %v, %d position reads", outputs, err, chain.positions)
-	}
-	output := outputs[0]
-	want := crypto.CreateAddress(mainnetCore, 2)
-	if output.Inputs[0] != want.Big().String() || len(output.Actions) != 0 {
-		t.Fatalf("Iris runtime output = %v, expected only pod %s", output, want)
-	}
-	if _, _, err := recipes.Assemble(recipe, tree, output.Inputs, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-
-	chain.allSettled = true
-	if _, err := p.PrepareRecipe(t.Context(), s, recipe, tree, nil); !errors.Is(err, provider.ErrNotReady) {
-		t.Fatalf("no claimable bonds: %v", err)
+	for _, tc := range []struct {
+		name       string
+		recipe     recipes.Recipe
+		allSettled bool
+		unsettled  func(*binding.Struct1)
+	}{
+		{name: "skips surplus", recipe: recipe},
+		{name: "bounded recipe skips surplus", recipe: claimProgram(s.Account, tree.Root, true, false)},
+		{name: "positive-bond recipe skips surplus", recipe: claimProgram(s.Account, tree.Root, true, true)},
+		{name: "skips debt", recipe: recipe, unsettled: func(p *binding.Struct1) { p.Debt = big.NewInt(50) }},
+		{name: "skips fixed leg", recipe: recipe, unsettled: func(p *binding.Struct1) { p.FixedLeg = big.NewInt(50) }},
+		{name: "no fully settled bond", recipe: recipe, allSettled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &chainFixture{t: t, snapshot: s, allSettled: tc.allSettled, unsettled: tc.unsettled}
+			p, err := NewAutomatic(provider.Deps{Chain: chain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			outputs, err := p.PrepareRecipe(t.Context(), s, tc.recipe, tree, nil)
+			if tc.allSettled {
+				if len(outputs) != 0 || !errors.Is(err, provider.ErrNotReady) {
+					t.Fatalf("expected idle bond discovery, got %v, %v", outputs, err)
+				}
+				return
+			}
+			if err != nil || len(outputs) != 1 || chain.positions != 4 {
+				t.Fatalf("Iris claim discovery = %v, %v, %d position reads", outputs, err, chain.positions)
+			}
+			output := outputs[0]
+			want := crypto.CreateAddress(mainnetCore, 2)
+			if output.Inputs[0] != want.Big().String() || len(output.Actions) != 0 {
+				t.Fatalf("Iris runtime output = %v, expected only pod %s", output, want)
+			}
+			if _, _, err := recipes.Assemble(tc.recipe, tree, output.Inputs, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
