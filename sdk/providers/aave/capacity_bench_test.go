@@ -27,7 +27,7 @@ func BenchmarkSharedCapacityDependencies(b *testing.B) {
 			last := recipes.Value{Source: recipes.Result, Value: big.NewInt(int64(len(r.Steps) - 1))}
 			b.ReportAllocs()
 			for b.Loop() {
-				if ok, err := capacityChain(r, last, map[uint]bool{}); err != nil || !ok {
+				if ok, err := capacityChain(r, last, &capacityNodes{}); err != nil || !ok {
 					b.Fatal(ok, err)
 				}
 			}

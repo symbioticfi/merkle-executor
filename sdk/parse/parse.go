@@ -2,7 +2,9 @@
 package parse
 
 import (
+	"encoding/hex"
 	"math/big"
+	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/go-errors/errors"
@@ -11,6 +13,13 @@ import (
 func Uint256(s string) (*big.Int, error) {
 	if s == "" {
 		return nil, errors.New("empty uint256")
+	}
+	// Avoid big.Int's decimal scanner for the common machine-word range.
+	// Explicit base ten rejects signs, base prefixes, whitespace and separators.
+	if len(s) <= 20 {
+		if n, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return new(big.Int).SetUint64(n), nil
+		}
 	}
 	for _, c := range s {
 		if c < '0' || c > '9' {
@@ -25,10 +34,16 @@ func Uint256(s string) (*big.Int, error) {
 }
 
 func Address(s string) (common.Address, error) {
-	if !common.IsHexAddress(s) {
+	if len(s) == 2+common.AddressLength*2 && (s[:2] == "0x" || s[:2] == "0X") {
+		s = s[2:]
+	}
+	var v common.Address
+	if len(s) != len(v)*2 {
+		return v, errors.New("invalid address")
+	}
+	if _, err := hex.Decode(v[:], []byte(s)); err != nil {
 		return common.Address{}, errors.New("invalid address")
 	}
-	v := common.HexToAddress(s)
 	if v == (common.Address{}) {
 		return v, errors.New("zero address")
 	}

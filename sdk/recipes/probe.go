@@ -3,6 +3,7 @@ package recipes
 import (
 	"context"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/go-errors/errors"
@@ -16,11 +17,8 @@ var probeResults = Arguments("uint256[]", "bytes")
 // its resulting state with host-owned eth_call-only code. Numerical witnesses must
 // be verified against the full original execute before sending.
 func ProbePrefix(ctx context.Context, reader provider.Reader, snapshot Snapshot, recipe Recipe, before uint, runtime PrefixRuntime, code, query []byte) ([]byte, map[uint]*big.Int, error) {
-	prefix, expressions, err := probePrefix(recipe, before)
-	if err != nil {
-		return nil, nil, err
-	}
-	program, err := buildPrefix(prefix, expressions, runtime)
+	runtime.AvailableInputs = nil
+	prefix, program, err := buildProbePrefix(recipe, before, runtime)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -56,15 +54,13 @@ func ProbePrefix(ctx context.Context, reader provider.Reader, snapshot Snapshot,
 
 // ValidateProbePrefix rejects unresolved runtime dependencies before network I/O.
 func ValidateProbePrefix(recipe Recipe, before uint, runtime PrefixRuntime) error {
-	prefix, expressions, err := probePrefix(recipe, before)
-	if err != nil {
-		return err
-	}
-	return ValidatePrefix(prefix, expressions, runtime)
+	_, _, err := buildProbePrefix(recipe, before, runtime)
+	return err
 }
-func probePrefix(recipe Recipe, before uint) (Recipe, []Value, error) {
+
+func buildProbePrefix(recipe Recipe, before uint, runtime PrefixRuntime) (Recipe, prefixProgram, error) {
 	if before > uint(len(recipe.Steps)) {
-		return Recipe{}, nil, errors.New("recipe probe prefix exceeds program")
+		return Recipe{}, prefixProgram{}, errors.New("recipe probe prefix exceeds program")
 	}
 	prefix := CloneRecipe(recipe)
 	prefix.Steps = prefix.Steps[:before]
@@ -77,5 +73,9 @@ func probePrefix(recipe Recipe, before uint) (Recipe, []Value, error) {
 			expressions = append(expressions, Value{Source: Result, Value: big.NewInt(int64(index))})
 		}
 	}
-	return prefix, expressions, nil
+	// Skips use full-recipe indices. The synthetic Add occupies the first
+	// excluded index and must never inherit that instruction's skip.
+	runtime.SkipSteps = slices.DeleteFunc(slices.Clone(runtime.SkipSteps), func(i uint) bool { return i >= before })
+	program, err := buildPrefix(prefix, expressions, runtime)
+	return prefix, program, err
 }

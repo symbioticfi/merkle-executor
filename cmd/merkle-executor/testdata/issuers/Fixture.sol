@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.38;
+pragma solidity 0.8.39;
 
 // Local lifecycle fixture only. Minting, vault registration and fulfillment are
 // deliberately permissionless to keep issuer administration outside this test.

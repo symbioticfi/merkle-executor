@@ -94,7 +94,13 @@ func (r *plannerScaleReader) HeaderByHash(context.Context, common.Hash) (*types.
 	return r.header, nil
 }
 func (r *plannerScaleReader) FilterLogs(_ context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
-	return []types.Log{r.logs[q.Addresses[0]]}, nil
+	var events []types.Log
+	for _, address := range q.Addresses {
+		if event, ok := r.logs[address]; ok {
+			events = append(events, event)
+		}
+	}
+	return events, nil
 }
 func (r *plannerScaleReader) CallContract(_ context.Context, msg ethereum.CallMsg, block *big.Int) ([]byte, error) {
 	if msg.Gas != 0 {
@@ -299,8 +305,12 @@ func TestPlannerAllCandidatesUnavailableRemainErrors(t *testing.T) {
 	p.Chain = struct{ Backend }{r}
 	r.bad = r.members[0].Snapshot.Executor
 	r.deferredError = errors.New("executor metadata unavailable")
-	if _, err := p.PrepareExecution(t.Context(), strategies); !errors.Is(err, r.deferredError) || errors.Is(err, provider.ErrNotReady) {
+	plan, err := p.PrepareExecution(t.Context(), strategies)
+	if !errors.Is(err, r.deferredError) || errors.Is(err, provider.ErrNotReady) {
 		t.Fatalf("failed candidate became idle: %v", err)
+	}
+	if !errors.Is(plan.Failures[strategies[0].Config.Name], r.deferredError) {
+		t.Fatal("failed discovery lost its strategy for per-executor reporting")
 	}
 }
 

@@ -3,6 +3,7 @@ package recipes
 import (
 	"bytes"
 	"container/list"
+	"math/big"
 	"strings"
 	"sync"
 
@@ -81,6 +82,27 @@ func (c *RecipeCache) load(key evidenceKey) *recipeEvidence {
 		}
 	}
 	return nil
+}
+
+// authenticated checks a cache copy against the fresh on-chain commitment.
+func (c *RecipeCache) authenticated(snapshot Snapshot, chainID *big.Int) (Recipe, bool) {
+	if c == nil {
+		return Recipe{}, false
+	}
+	hint := c.load(evidenceKey{chainID: chainID.String(), executor: snapshot.Executor})
+	if hint == nil {
+		return Recipe{}, false
+	}
+	if hint.hash == snapshot.RecipeHash && hint.block == snapshot.RecipeBlock {
+		hash, err := HashRecipe(hint.recipe)
+		if err == nil && hash == snapshot.RecipeHash {
+			if _, err := Inspect(hint.recipe); err == nil {
+				return hint.recipe, true
+			}
+		}
+	}
+	c.discard(hint)
+	return Recipe{}, false
 }
 
 // discard only removes the frozen hint, never a concurrent newer replacement.

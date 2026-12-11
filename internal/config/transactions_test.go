@@ -56,3 +56,17 @@ func TestTransactionBudgetDecoderPreservesStrictFields(t *testing.T) {
 		t.Fatalf("fractional fee policy changed: %v", err)
 	}
 }
+
+func TestFeeCapMustFitSenderWeiRange(t *testing.T) {
+	for _, tc := range []struct {
+		gwei  string
+		valid bool
+	}{{"0.0000000001", false}, {"1e72", false}, {"0.000000001", true}, {"30.25", true}} {
+		t.Run(tc.gwei, func(t *testing.T) {
+			_, err := Load(writeConfig(t, validConfig+"mode: send\ntxManager: {maxFeeGwei: "+tc.gwei+"}\n"))
+			if (err == nil) != tc.valid {
+				t.Fatalf("fee cap %s: %v", tc.gwei, err)
+			}
+		})
+	}
+}

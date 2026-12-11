@@ -63,7 +63,7 @@ func ManagedActions(recipe Recipe, tree *Tree) ([]ManagedAction, error) {
 			if err = validateBindings(slot.Bindings[i], len(leaf.Data), func(Value) error { return nil }); err != nil {
 				return nil, err
 			}
-			actions = append(actions, ManagedAction{Key: actionKey(slot.StepIndex, i), Step: slot.StepIndex, Slot: slot, Leaf: leaf, Bindings: slot.Bindings[i]})
+			actions = append(actions, ManagedAction{Key: actionKey(slot.StepIndex, i), Step: slot.StepIndex, Slot: slot, Leaf: *leaf, Bindings: slot.Bindings[i]})
 		}
 	}
 	return actions, nil
@@ -71,7 +71,7 @@ func ManagedActions(recipe Recipe, tree *Tree) ([]ManagedAction, error) {
 
 // Pinned checks an identity field is fully committed and cannot be rebound.
 func (a ManagedAction) Pinned(offset, length int) error {
-	if offset < 0 || length < 0 || offset+length > len(a.Leaf.Data) || len(a.Leaf.DataMask) != len(a.Leaf.Data) {
+	if offset < 0 || length < 0 || offset > len(a.Leaf.Data)-length || len(a.Leaf.DataMask) != len(a.Leaf.Data) {
 		return errors.New("identity field exceeds calldata")
 	}
 	for _, mask := range a.Leaf.DataMask[offset : offset+length] {
@@ -161,10 +161,11 @@ func EconomicExpressions(value EconomicValue) []Value {
 // Floor combines the recipe's preceding lower bounds. Equality remains exact.
 func Floor(recipe Recipe, value Value, before uint) ([]EconomicValue, error) {
 	if value.Source == Literal || value.Source == Result {
-		if _, err := dependencies(recipe, []Value{value}); err != nil {
+		economic, err := ExactValue(recipe, value, before)
+		if err != nil {
 			return nil, err
 		}
-		return []EconomicValue{{Expression: value, Exact: true}}, nil
+		return []EconomicValue{economic}, nil
 	}
 	if value.Source != Input || value.Value == nil || !value.Value.IsUint64() {
 		return nil, errors.New("minimum proceeds must be a recipe value")
@@ -172,6 +173,9 @@ func Floor(recipe Recipe, value Value, before uint) ([]EconomicValue, error) {
 	index := uint(value.Value.Uint64())
 	var floors []EconomicValue
 	for i := uint(0); i < before && i < uint(len(recipe.Steps)); i++ {
+		if len(recipe.Steps[i]) == 0 {
+			return nil, errors.Errorf("empty recipe step %d", i)
+		}
 		op := recipe.Steps[i][0]
 		if op != LessOrEqual && op != Equal {
 			continue
@@ -205,15 +209,16 @@ func Floor(recipe Recipe, value Value, before uint) ([]EconomicValue, error) {
 }
 
 func boundSource(recipe Recipe, value Value, before uint) (Value, error) {
-	if value.Source != Input {
-		return value, nil
-	}
-	return equalityAnchor(recipe, value, before)
+	exact, err := exactSource(recipe, value, before)
+	return exact.Expression, err
 }
 
 func equalityAnchor(recipe Recipe, input Value, before uint) (Value, error) {
 	var result Value
-	for i := uint(0); i < before; i++ {
+	for i := uint(0); i < min(before, uint(len(recipe.Steps))); i++ {
+		if len(recipe.Steps[i]) == 0 {
+			return Value{}, errors.Errorf("empty recipe step %d", i)
+		}
 		if recipe.Steps[i][0] != Equal {
 			continue
 		}
@@ -227,6 +232,9 @@ func equalityAnchor(recipe Recipe, input Value, before uint) (Value, error) {
 		}
 		if !sameValue(b, input) || (a.Source != Result && a.Source != Literal) {
 			continue
+		}
+		if a.Source == Result && (!a.Value.IsUint64() || a.Value.Uint64() >= uint64(i)) {
+			return Value{}, errors.New("equality source must precede the comparison")
 		}
 		if result.Value != nil && !sameValue(result, a) {
 			return Value{}, errors.New("trade amount has ambiguous equality sources")

@@ -415,19 +415,63 @@ func TestRAMSettlementReservesAccountAndRetriesTask(t *testing.T) {
 		t.Fatalf("task did not settle: %d", calls)
 	}
 }
-func TestRAMRevertHaltsEverySelectedMember(t *testing.T) {
+func TestRAMRevertRetriesAfterBackoff(t *testing.T) {
 	k, p, s := runtimeHarness(t)
+	revert := func() {
+		t.Helper()
+		if err := k.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.result = confirmedResult()
+		s.result.Reverted = true
+		if err := k.Tick(t.Context()); err == nil {
+			t.Fatal("revert hidden")
+		}
+	}
+	revert()
+	_ = k.Tick(t.Context())
+	if len(p.visits) != 1 || len(s.requests) != 1 || k.Pending() || k.reverts["one"] != 1 {
+		t.Fatal("reverted recipe repeated before its backoff")
+	}
+	if wait := time.Until(k.next["one"]); wait <= 59*time.Minute || wait > time.Hour {
+		t.Fatalf("first retry in %s, want the one-hour interval", wait)
+	}
+	// Once the backoff passes, the strategy is prepared and sent again.
+	k.next["one"] = time.Now()
+	revert()
+	if len(p.visits) != 2 || len(s.requests) != 2 || k.reverts["one"] != 2 {
+		t.Fatalf("strategy not retried after its backoff: prepares=%d sends=%d", len(p.visits), len(s.requests))
+	}
+	// A confirmed transaction clears the count.
+	k.next["one"] = time.Now()
 	if err := k.Tick(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	s.result = confirmedResult()
-	s.result.Reverted = true
-	if err := k.Tick(t.Context()); err == nil {
-		t.Fatal("revert hidden")
+	if err := k.Tick(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	_ = k.Tick(t.Context())
-	if len(p.visits) != 1 || len(s.requests) != 1 || k.Pending() {
-		t.Fatal("reverted recipe repeated")
+	if _, counted := k.reverts["one"]; counted {
+		t.Fatal("a confirmed transaction kept the revert count")
+	}
+}
+
+func TestRevertBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		interval time.Duration
+		reverts  int
+		want     time.Duration
+	}{
+		{0, 1, time.Minute},
+		{15 * time.Second, 1, time.Minute},
+		{15 * time.Second, 3, 4 * time.Minute},
+		{10 * time.Minute, 2, 20 * time.Minute},
+		{10 * time.Minute, 20, time.Hour},
+		{2 * time.Hour, 1, time.Hour},
+	} {
+		if got := revertBackoff(tc.interval, tc.reverts); got != tc.want {
+			t.Fatalf("revertBackoff(%s, %d) = %s, want %s", tc.interval, tc.reverts, got, tc.want)
+		}
 	}
 }
 func TestRAMIdleAndInvalidPreparationRemainDistinct(t *testing.T) {
@@ -519,5 +563,66 @@ func TestConfirmedMembersRetainReceiptOnlyForSettlementTasks(t *testing.T) {
 	a, b := k.settlements["two"].execution, k.settlements["three"].execution
 	if k.settlements["one"].execution != nil || a == nil || a != b || a == result.Execution {
 		t.Fatal("expected one privately owned receipt shared by the two task members")
+	}
+}
+
+func TestKeeperGroupReplansOnlyAfterDefiniteNonInclusion(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cause        error
+		busy, retain bool
+	}{
+		{"confirmed bundle expiry", transaction.ErrBundleExpired, false, false},
+		{"superseded by confirmed nonce", transaction.ErrNonceConsumed, false, false},
+		{"nonce observation still pending", transaction.ErrNonceConsumed, true, true},
+		{"ambiguous observation", context.DeadlineExceeded, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, _, _ := runtimeHarness(t)
+			sender := &runtimeGroupSender{}
+			k.Sender = sender
+			if err := k.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			ticket := sender.tickets[0]
+			ticket.busy, ticket.pollErr = tc.busy, tc.cause
+			if err := k.Tick(t.Context()); !errors.Is(err, tc.cause) {
+				t.Fatalf("poll error %v", err)
+			}
+			if k.Pending() != tc.retain || len(sender.group) != 1 {
+				t.Fatalf("pending=%t submissions=%d", k.Pending(), len(sender.group))
+			}
+			if !tc.retain {
+				if err := k.Tick(t.Context()); err != nil || len(sender.group) != 2 {
+					t.Fatalf("fresh group after definitive outcome: submissions=%d err=%v", len(sender.group), err)
+				}
+			}
+		})
+	}
+}
+
+func TestKeeperRejectsUnusableGroupReceiptWithoutLosingOwnership(t *testing.T) {
+	for _, mode := range []string{"missing execution", "mismatched hash", "invalid block"} {
+		t.Run(mode, func(t *testing.T) {
+			k, _, _ := runtimeHarness(t)
+			sender := &runtimeGroupSender{}
+			k.Sender = sender
+			if err := k.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			receipt := confirmedResult()
+			switch mode {
+			case "missing execution":
+				receipt.Execution = nil
+			case "mismatched hash":
+				receipt.Hash = common.Hash{99}
+			case "invalid block":
+				receipt.Execution.BlockNumber = nil
+			}
+			sender.tickets[0].result = receipt
+			if err := k.Tick(t.Context()); err == nil || !k.Pending() || len(k.settlements) != 0 || len(sender.group) != 1 {
+				t.Fatalf("receipt outcome err=%v pending=%t settlements=%d submissions=%d", err, k.Pending(), len(k.settlements), len(sender.group))
+			}
+		})
 	}
 }

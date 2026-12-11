@@ -165,17 +165,26 @@ type Manager struct {
 	nonceFloor                uint64
 }
 
-// New validates local configuration only. Initialize and Start are explicit host actions.
-func New(backend Backend, s signer.Signer, chainID *big.Int, cfg Config, log logr.Logger) (*Manager, error) {
-	if backend == nil || s == nil || s.Address() == (common.Address{}) || chainID == nil || chainID.Sign() <= 0 || chainID.BitLen() > 256 || cfg.Confirmations > 1024 {
-		return nil, errors.New("backend, signer, positive chain ID and bounded confirmations required")
-	}
+// FeeLimitWei returns the fee ceiling applied by the sender after conversion from gwei.
+func (cfg Config) FeeLimitWei() (*big.Int, error) {
 	if cfg.MaxFeeGwei < 0 || math.IsNaN(cfg.MaxFeeGwei) || math.IsInf(cfg.MaxFeeGwei, 0) {
 		return nil, errors.New("finite nonnegative maxFeeGwei required")
 	}
 	limit, _ := new(big.Float).Mul(big.NewFloat(cfg.MaxFeeGwei), big.NewFloat(1_000_000_000)).Int(nil)
 	if !uint256(limit) || cfg.MaxFeeGwei != 0 && limit.Sign() == 0 {
 		return nil, errors.New("maxFeeGwei is outside the transaction fee range")
+	}
+	return limit, nil
+}
+
+// New validates local configuration only. Initialize and Start are explicit host actions.
+func New(backend Backend, s signer.Signer, chainID *big.Int, cfg Config, log logr.Logger) (*Manager, error) {
+	if backend == nil || s == nil || s.Address() == (common.Address{}) || chainID == nil || chainID.Sign() <= 0 || chainID.BitLen() > 256 || cfg.Confirmations > 1024 {
+		return nil, errors.New("backend, signer, positive chain ID and bounded confirmations required")
+	}
+	limit, err := cfg.FeeLimitWei()
+	if err != nil {
+		return nil, err
 	}
 	if cfg.MaxGas == 0 {
 		cfg.MaxGas = DefaultMaxGas
