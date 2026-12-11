@@ -1,7 +1,6 @@
 package iris
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -50,9 +49,8 @@ func TestOwnsOnlyGuardedClaimInput(t *testing.T) {
 	p := &Provider{}
 	for _, candidate := range []recipes.Recipe{
 		recipe,
-		claimProgram(s.Account, tree.Root, bondEncoding{podBounds: true}),
-		claimProgram(s.Account, tree.Root, bondEncoding{podBounds: true, positiveBond: true}),
-		claimProgram(s.Account, tree.Root, bondEncoding{released: true}),
+		claimProgram(s.Account, tree.Root, true, false),
+		claimProgram(s.Account, tree.Root, true, true),
 	} {
 		req, err := p.RecipeRequirements(s, candidate, tree)
 		if err != nil || !slices.Equal(req.Inputs, []uint{0}) {
@@ -76,39 +74,12 @@ func TestOwnsOnlyGuardedClaimInput(t *testing.T) {
 	}
 }
 
-func TestReleasedBondProgramLayout(t *testing.T) {
-	s, _, tree := claimFixture(t)
-	r := claimProgram(s.Account, tree.Root, bondEncoding{released: true})
-	word := func(prefix int64, value int64) *big.Int {
-		return new(big.Int).Add(new(big.Int).Lsh(big.NewInt(prefix), 216), big.NewInt(value))
-	}
-	pod := word(0x0401, 0)
-	wantQueries := [][]byte{
-		pack(queryArgs, mainnetCore, coreABI.PackGetLoan(common.Address{}), []*big.Int{pod}, big.NewInt(32)),
-		pack(queryArgs, mainnetCore, coreABI.PackGetPosition(common.Address{}), []*big.Int{pod}, big.NewInt(128)),
-		pack(queryArgs, mainnetCore, coreABI.PackGetPosition(common.Address{}), []*big.Int{pod}, big.NewInt(96)),
-	}
-	wantSteps := [][]byte{
-		append([]byte{recipes.Read}, pack(readArgs, big.NewInt(0))...),
-		append([]byte{recipes.Equal}, pack(compareArgs, word(0x02, 0), s.Account.Big())...),
-		append([]byte{recipes.Read}, pack(readArgs, big.NewInt(1))...),
-		append([]byte{recipes.Equal}, pack(compareArgs, word(0x02, 2), big.NewInt(0))...),
-		append([]byte{recipes.Read}, pack(readArgs, big.NewInt(2))...),
-		manageStep(tree.Root, 1, pod, word(0x2402, 4)),
-	}
-	if !slices.EqualFunc(r.Queries, wantQueries, bytes.Equal) {
-		t.Fatalf("released bond queries = %x; want %x", r.Queries, wantQueries)
-	}
-	if !slices.EqualFunc(r.Steps, wantSteps, bytes.Equal) {
-		t.Fatalf("released bond steps = %x; want %x", r.Steps, wantSteps)
-	}
-}
-
 type chainFixture struct {
 	t          *testing.T
 	snapshot   provider.Snapshot
 	positions  int
 	allSettled bool
+	unsettled  func(*binding.Struct1)
 }
 
 func (c *chainFixture) NonceAt(_ context.Context, account common.Address, block *big.Int) (uint64, error) {
@@ -151,7 +122,11 @@ func (c *chainFixture) CallContract(_ context.Context, call ethereum.CallMsg, bl
 		Surplus: z, LastUpdate: 1}
 	switch pod {
 	case crypto.CreateAddress(mainnetCore, 1):
-		position.Surplus = big.NewInt(50)
+		if c.unsettled != nil {
+			c.unsettled(&position)
+		} else {
+			position.Surplus = big.NewInt(50)
+		}
 	case crypto.CreateAddress(mainnetCore, 2):
 		if c.allSettled {
 			position.Bond = z
@@ -166,45 +141,44 @@ func (c *chainFixture) CallContract(_ context.Context, call ethereum.CallMsg, bl
 	return method.Outputs.Pack(position)
 }
 
-func TestSuppliesOwnedPodWithBondForMatchedEncoding(t *testing.T) {
-	s, legacy, tree := claimFixture(t)
+func TestSuppliesFinishedOwnedPodWithBond(t *testing.T) {
+	s, recipe, tree := claimFixture(t)
 	for _, tc := range []struct {
 		name       string
 		recipe     recipes.Recipe
 		allSettled bool
-		pods       []uint64
+		unsettled  func(*binding.Struct1)
 	}{
-		{name: "current legacy", recipe: legacy, pods: []uint64{2}},
-		{name: "bounded legacy", recipe: claimProgram(s.Account, tree.Root, bondEncoding{podBounds: true}), pods: []uint64{2}},
-		{name: "positive-bond legacy", recipe: claimProgram(s.Account, tree.Root, bondEncoding{podBounds: true, positiveBond: true}), pods: []uint64{2}},
-		{name: "released includes outstanding surplus", recipe: claimProgram(s.Account, tree.Root, bondEncoding{released: true}), pods: []uint64{1, 2}},
-		{name: "no fully settled bond", recipe: legacy, allSettled: true},
+		{name: "skips surplus", recipe: recipe},
+		{name: "bounded recipe skips surplus", recipe: claimProgram(s.Account, tree.Root, true, false)},
+		{name: "positive-bond recipe skips surplus", recipe: claimProgram(s.Account, tree.Root, true, true)},
+		{name: "skips debt", recipe: recipe, unsettled: func(p *binding.Struct1) { p.Debt = big.NewInt(50) }},
+		{name: "skips fixed leg", recipe: recipe, unsettled: func(p *binding.Struct1) { p.FixedLeg = big.NewInt(50) }},
+		{name: "no fully settled bond", recipe: recipe, allSettled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			chain := &chainFixture{t: t, snapshot: s, allSettled: tc.allSettled}
+			chain := &chainFixture{t: t, snapshot: s, allSettled: tc.allSettled, unsettled: tc.unsettled}
 			p, err := NewAutomatic(provider.Deps{Chain: chain})
 			if err != nil {
 				t.Fatal(err)
 			}
 			outputs, err := p.PrepareRecipe(t.Context(), s, tc.recipe, tree, nil)
-			if len(tc.pods) == 0 {
+			if tc.allSettled {
 				if len(outputs) != 0 || !errors.Is(err, provider.ErrNotReady) {
 					t.Fatalf("expected idle bond discovery, got %v, %v", outputs, err)
 				}
 				return
 			}
-			if err != nil || len(outputs) != len(tc.pods) || chain.positions != 4 {
+			if err != nil || len(outputs) != 1 || chain.positions != 4 {
 				t.Fatalf("Iris claim discovery = %v, %v, %d position reads", outputs, err, chain.positions)
 			}
-			for i, nonce := range tc.pods {
-				output := outputs[i]
-				want := crypto.CreateAddress(mainnetCore, nonce)
-				if output.Inputs[0] != want.Big().String() || len(output.Actions) != 0 {
-					t.Fatalf("Iris runtime output = %v, expected only pod %s", output, want)
-				}
-				if _, _, err := recipes.Assemble(tc.recipe, tree, output.Inputs, nil, nil); err != nil {
-					t.Fatal(err)
-				}
+			output := outputs[0]
+			want := crypto.CreateAddress(mainnetCore, 2)
+			if output.Inputs[0] != want.Big().String() || len(output.Actions) != 0 {
+				t.Fatalf("Iris runtime output = %v, expected only pod %s", output, want)
+			}
+			if _, _, err := recipes.Assemble(tc.recipe, tree, output.Inputs, nil, nil); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

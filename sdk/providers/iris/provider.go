@@ -41,7 +41,7 @@ func (*Provider) RecipeRequirements(s provider.Snapshot, recipe recipes.Recipe, 
 		}
 		return keeper.RecipeRequirements{Actions: []string{action.Key}}, nil
 	}
-	_, matched, err := matchesClaim(s, recipe, tree)
+	matched, err := matchesClaim(s, recipe, tree)
 	if err != nil || !matched {
 		return keeper.RecipeRequirements{}, err
 	}
@@ -59,7 +59,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, recip
 		}
 		return p.claimProceeds(ctx, s, action)
 	}
-	encoding, matched, err := matchesClaim(s, recipe, tree)
+	matched, err := matchesClaim(s, recipe, tree)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, recip
 	}
 	var outputs []provider.Output
 	err = p.scanLoans(ctx, s, func(loans []ownedLoan) error {
-		pods, err := p.completedPage(ctx, s, loans, encoding)
+		pods, err := p.completedPage(ctx, s, loans)
 		if err != nil {
 			return err
 		}
@@ -151,7 +151,7 @@ func (p *Provider) ownedLoanPage(ctx context.Context, s provider.Snapshot, start
 	return owned, nil
 }
 
-func (p *Provider) completedPage(ctx context.Context, s provider.Snapshot, loans []ownedLoan, encoding bondEncoding) ([]common.Address, error) {
+func (p *Provider) completedPage(ctx context.Context, s provider.Snapshot, loans []ownedLoan) ([]common.Address, error) {
 	positionReads := make([]protocolio.ReadRequest, 0, len(loans))
 	for _, loan := range loans {
 		positionReads = append(positionReads, protocolio.ContractRead(mainnetCore, coreABI.PackGetPosition(loan.pod), s.BlockNumber, true))
@@ -173,8 +173,8 @@ func (p *Provider) completedPage(ctx context.Context, s provider.Snapshot, loans
 		if position.LastUpdate == 0 {
 			return nil, errors.Errorf("Iris position for pod %s has lastUpdate 0", loan.pod)
 		}
-		if position.Bond.Sign() > 0 && position.BondRequirement.Sign() == 0 &&
-			(encoding.released || (position.Debt.Sign() == 0 && position.FixedLeg.Sign() == 0 && position.Surplus.Sign() == 0)) {
+		if position.Bond.Sign() > 0 && position.Debt.Sign() == 0 && position.BondRequirement.Sign() == 0 &&
+			position.FixedLeg.Sign() == 0 && position.Surplus.Sign() == 0 {
 			completed = append(completed, loan.pod)
 		}
 	}

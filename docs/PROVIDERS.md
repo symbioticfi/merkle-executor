@@ -288,8 +288,7 @@ external chain, hosted quote/order or live signing verification is implied.
 ## Native issuer claims
 
 Hosts register the stateless `sdk/providers/claims.NewAutomatic` provider for
-one unconditional managed claim with no recipe queries or bindings, or for a
-standalone guarded Iris bond withdrawal.
+one unconditional managed claim with no recipe queries or bindings.
 
 | Claim shape | Discovery and selection |
 | --- | --- |
@@ -315,25 +314,17 @@ native recipes resolve their own reads and amounts through the generic planner.
 The [ABI subset](../sdk/schemas/NATIVE_CLAIMS.md) records exact source pins and
 deliberate limits. It contains no native deployment catalogue.
 
-### Iris bond and proceeds claims
+### Iris settled proceeds
 
-Both Iris shapes require Ethereum (chain 1), Iris core
+The proceeds claim requires Ethereum (chain 1), Iris core
 `0x77310475712D7a127D694B3e9D186d9f4a423bd9`, zero native value and a pinned
-selector. Discovery pages through the core's CREATE sequence at the pinned block
-and only uses loans whose solver is the MerkleAccount.
+selector. The recipe has one Manage action with literal gate `1`, no queries and no
+bindings. The leaf must be the 132-byte `claim(address,uint256,address,address)`
+call (`0xc83958d1`) with both `onBehalf` and `receiver` fully pinned to the
+MerkleAccount.
 
-- **Proceeds:** One Manage action with literal gate `1`, no queries and no
-  bindings. The leaf must be the 132-byte `claim(address,uint256,address,address)`
-  call (`0xc83958d1`) with both `onBehalf` and `receiver` fully pinned to the
-  MerkleAccount. The provider batches `claimable(token, account)` reads for the
-  distinct debt and collateral tokens from owned loans. It returns one action in
-  ascending token-address order per positive, mask-permitted full balance. If no
-  balance can be claimed, preparation is idle.
-- **Bond:** The exact released Curator program reads the loan solver (offset 32),
-  checks it against the account, checks the position's bond requirement (offset
-  128) is zero, then reads the full bond (offset 96). The provider supplies the
-  pod as Input 0 without extra bounds checks; the recipe binds it at calldata
-  offset 4 and the bond at offset 36 of `withdrawBond`, with the receiver pinned
-  to the account. A released bond is eligible when positive even if debt, fixed
-  leg or surplus remain. The three legacy encodings keep their original strict
-  zero checks for those fields and remain recognized byte-for-byte.
+Discovery pages through the core's CREATE sequence at the pinned block and only
+uses loans whose solver is the MerkleAccount. The provider batches
+`claimable(token, account)` reads for the distinct debt and collateral tokens from
+those loans. It returns one action in ascending token-address order per positive,
+mask-permitted full balance. If no balance can be claimed, preparation is idle.
