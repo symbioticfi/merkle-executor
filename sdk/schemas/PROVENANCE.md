@@ -94,3 +94,9 @@ Iris bond claims use the two view methods in [Iris core's IIris.sol](https://git
 The provider supplies the pod input only for the standalone Curator bond claim recipe on Ethereum.
 The committed recipe verifies the solver and the settlement fields, derives the full bond amount,
 and pins the MerkleAccount as receiver.
+
+Iris proceeds claims use `claimable` and `claim` from the same interface, vendored
+in `abi/Iris.json`. The provider discovers tokens from owned loans in the core's
+CREATE sequence at the pinned snapshot and batches the caller-independent
+`claimable` reads. It fills `claim` with the full permitted balance and pins both
+account arguments to the MerkleAccount.

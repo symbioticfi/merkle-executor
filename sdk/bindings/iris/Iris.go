@@ -57,7 +57,7 @@ type Struct1 struct {
 
 // IrisMetaData contains all meta data concerning the Iris contract.
 var IrisMetaData = bind.MetaData{
-	ABI: "[{\"type\":\"function\",\"name\":\"getLoan\",\"stateMutability\":\"view\",\"inputs\":[{\"type\":\"address\",\"name\":\"pod\"}],\"outputs\":[{\"type\":\"tuple\",\"name\":\"\",\"components\":[{\"type\":\"address\",\"name\":\"borrower\"},{\"type\":\"address\",\"name\":\"solver\"},{\"type\":\"address\",\"name\":\"collateralToken\"},{\"type\":\"address\",\"name\":\"debtToken\"},{\"type\":\"uint128\",\"name\":\"venueBitmap\"},{\"type\":\"uint32\",\"name\":\"maturity\"},{\"type\":\"uint32\",\"name\":\"overduePeriod\"},{\"type\":\"uint16\",\"name\":\"fixedRate\"},{\"type\":\"uint16\",\"name\":\"overdueRate\"},{\"type\":\"uint16\",\"name\":\"bondLltv\"},{\"type\":\"uint16\",\"name\":\"fee\"}]}]},{\"type\":\"function\",\"name\":\"getPosition\",\"stateMutability\":\"view\",\"inputs\":[{\"type\":\"address\",\"name\":\"pod\"}],\"outputs\":[{\"type\":\"tuple\",\"name\":\"\",\"components\":[{\"type\":\"uint128\",\"name\":\"collateral\"},{\"type\":\"uint128\",\"name\":\"debt\"},{\"type\":\"uint128\",\"name\":\"bond\"},{\"type\":\"uint128\",\"name\":\"bondRequirement\"},{\"type\":\"uint128\",\"name\":\"collateralIndex\"},{\"type\":\"uint128\",\"name\":\"debtIndex\"},{\"type\":\"uint128\",\"name\":\"fixedLeg\"},{\"type\":\"uint128\",\"name\":\"floatingLeg\"},{\"type\":\"uint128\",\"name\":\"surplus\"},{\"type\":\"uint32\",\"name\":\"lastUpdate\"},{\"type\":\"uint8\",\"name\":\"venueId\"},{\"type\":\"bytes\",\"name\":\"data\"}]}]}]",
+	ABI: "[{\"type\":\"function\",\"name\":\"claim\",\"stateMutability\":\"nonpayable\",\"inputs\":[{\"type\":\"address\",\"name\":\"token\"},{\"type\":\"uint256\",\"name\":\"amount\"},{\"type\":\"address\",\"name\":\"onBehalf\"},{\"type\":\"address\",\"name\":\"receiver\"}],\"outputs\":[]},{\"type\":\"function\",\"name\":\"claimable\",\"stateMutability\":\"view\",\"inputs\":[{\"type\":\"address\",\"name\":\"token\"},{\"type\":\"address\",\"name\":\"account\"}],\"outputs\":[{\"type\":\"uint256\",\"name\":\"\"}]},{\"type\":\"function\",\"name\":\"getLoan\",\"stateMutability\":\"view\",\"inputs\":[{\"type\":\"address\",\"name\":\"pod\"}],\"outputs\":[{\"type\":\"tuple\",\"name\":\"\",\"components\":[{\"type\":\"address\",\"name\":\"borrower\"},{\"type\":\"address\",\"name\":\"solver\"},{\"type\":\"address\",\"name\":\"collateralToken\"},{\"type\":\"address\",\"name\":\"debtToken\"},{\"type\":\"uint128\",\"name\":\"venueBitmap\"},{\"type\":\"uint32\",\"name\":\"maturity\"},{\"type\":\"uint32\",\"name\":\"overduePeriod\"},{\"type\":\"uint16\",\"name\":\"fixedRate\"},{\"type\":\"uint16\",\"name\":\"overdueRate\"},{\"type\":\"uint16\",\"name\":\"bondLltv\"},{\"type\":\"uint16\",\"name\":\"fee\"}]}]},{\"type\":\"function\",\"name\":\"getPosition\",\"stateMutability\":\"view\",\"inputs\":[{\"type\":\"address\",\"name\":\"pod\"}],\"outputs\":[{\"type\":\"tuple\",\"name\":\"\",\"components\":[{\"type\":\"uint128\",\"name\":\"collateral\"},{\"type\":\"uint128\",\"name\":\"debt\"},{\"type\":\"uint128\",\"name\":\"bond\"},{\"type\":\"uint128\",\"name\":\"bondRequirement\"},{\"type\":\"uint128\",\"name\":\"collateralIndex\"},{\"type\":\"uint128\",\"name\":\"debtIndex\"},{\"type\":\"uint128\",\"name\":\"fixedLeg\"},{\"type\":\"uint128\",\"name\":\"floatingLeg\"},{\"type\":\"uint128\",\"name\":\"surplus\"},{\"type\":\"uint32\",\"name\":\"lastUpdate\"},{\"type\":\"uint8\",\"name\":\"venueId\"},{\"type\":\"bytes\",\"name\":\"data\"}]}]}]",
 	ID:  "Iris",
 }
 
@@ -84,6 +84,63 @@ func NewIris() *Iris {
 // Use this to create the instance object passed to abigen v2 library functions Call, Transact, etc.
 func (c *Iris) Instance(backend bind.ContractBackend, addr common.Address) *bind.BoundContract {
 	return bind.NewBoundContract(addr, c.abi, backend, backend, backend)
+}
+
+// PackClaim is the Go binding used to pack the parameters required for calling
+// the contract method with ID 0xc83958d1.  This method will panic if any
+// invalid/nil inputs are passed.
+//
+// Solidity: function claim(address token, uint256 amount, address onBehalf, address receiver) returns()
+func (iris *Iris) PackClaim(token common.Address, amount *big.Int, onBehalf common.Address, receiver common.Address) []byte {
+	enc, err := iris.abi.Pack("claim", token, amount, onBehalf, receiver)
+	if err != nil {
+		panic(err)
+	}
+	return enc
+}
+
+// TryPackClaim is the Go binding used to pack the parameters required for calling
+// the contract method with ID 0xc83958d1.  This method will return an error
+// if any inputs are invalid/nil.
+//
+// Solidity: function claim(address token, uint256 amount, address onBehalf, address receiver) returns()
+func (iris *Iris) TryPackClaim(token common.Address, amount *big.Int, onBehalf common.Address, receiver common.Address) ([]byte, error) {
+	return iris.abi.Pack("claim", token, amount, onBehalf, receiver)
+}
+
+// PackClaimable is the Go binding used to pack the parameters required for calling
+// the contract method with ID 0xd4570c1c.  This method will panic if any
+// invalid/nil inputs are passed.
+//
+// Solidity: function claimable(address token, address account) view returns(uint256)
+func (iris *Iris) PackClaimable(token common.Address, account common.Address) []byte {
+	enc, err := iris.abi.Pack("claimable", token, account)
+	if err != nil {
+		panic(err)
+	}
+	return enc
+}
+
+// TryPackClaimable is the Go binding used to pack the parameters required for calling
+// the contract method with ID 0xd4570c1c.  This method will return an error
+// if any inputs are invalid/nil.
+//
+// Solidity: function claimable(address token, address account) view returns(uint256)
+func (iris *Iris) TryPackClaimable(token common.Address, account common.Address) ([]byte, error) {
+	return iris.abi.Pack("claimable", token, account)
+}
+
+// UnpackClaimable is the Go binding that unpacks the parameters returned
+// from invoking the contract method with ID 0xd4570c1c.
+//
+// Solidity: function claimable(address token, address account) view returns(uint256)
+func (iris *Iris) UnpackClaimable(data []byte) (*big.Int, error) {
+	out, err := iris.abi.Unpack("claimable", data)
+	if err != nil {
+		return new(big.Int), err
+	}
+	out0 := abi.ConvertType(out[0], new(big.Int)).(*big.Int)
+	return out0, nil
 }
 
 // PackGetLoan is the Go binding used to pack the parameters required for calling

@@ -1,6 +1,30 @@
 [
   {
     "type": "function",
+    "name": "claim",
+    "stateMutability": "nonpayable",
+    "inputs": [
+      {"type": "address", "name": "token"},
+      {"type": "uint256", "name": "amount"},
+      {"type": "address", "name": "onBehalf"},
+      {"type": "address", "name": "receiver"}
+    ],
+    "outputs": []
+  },
+  {
+    "type": "function",
+    "name": "claimable",
+    "stateMutability": "view",
+    "inputs": [
+      {"type": "address", "name": "token"},
+      {"type": "address", "name": "account"}
+    ],
+    "outputs": [
+      {"type": "uint256", "name": ""}
+    ]
+  },
+  {
+    "type": "function",
     "name": "getLoan",
     "stateMutability": "view",
     "inputs": [

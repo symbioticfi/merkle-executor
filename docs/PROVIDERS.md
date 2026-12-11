@@ -313,3 +313,18 @@ by the daemon client) and honor the host operation deadline without silently tru
 native recipes resolve their own reads and amounts through the generic planner.
 The [ABI subset](../sdk/schemas/NATIVE_CLAIMS.md) records exact source pins and
 deliberate limits. It contains no native deployment catalogue.
+
+### Iris settled proceeds
+
+The proceeds claim requires Ethereum (chain 1), Iris core
+`0x77310475712D7a127D694B3e9D186d9f4a423bd9`, zero native value and a pinned
+selector. The recipe has one Manage action with literal gate `1`, no queries and no
+bindings. The leaf must be the 132-byte `claim(address,uint256,address,address)`
+call (`0xc83958d1`) with both `onBehalf` and `receiver` fully pinned to the
+MerkleAccount.
+
+Discovery pages through the core's CREATE sequence at the pinned block and only
+uses loans whose solver is the MerkleAccount. The provider batches
+`claimable(token, account)` reads for the distinct debt and collateral tokens from
+those loans. It returns one action in ascending token-address order per positive,
+mask-permitted full balance. If no balance can be claimed, preparation is idle.
