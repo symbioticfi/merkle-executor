@@ -38,31 +38,38 @@ func NewAutomatic(deps provider.Deps) (keeper.Provider, error) {
 	if deps.Chain == nil {
 		return nil, errors.New("native claims require chain reader")
 	}
-	bondClaims, err := iris.NewAutomatic(deps)
+	irisClaims, err := iris.NewAutomatic(deps)
 	if err != nil {
 		return nil, err
 	}
-	return automatic{native: &Provider{chain: deps.Chain}, bonds: bondClaims}, nil
+	return automatic{native: &Provider{chain: deps.Chain}, iris: irisClaims}, nil
 }
 
-// Native issuer claims have no queries. Guarded bond claims supply only a pod input.
 type automatic struct {
-	native, bonds keeper.Provider
-}
-
-func (p automatic) forRecipe(r recipes.Recipe) keeper.Provider {
-	if len(r.Queries) == 0 {
-		return p.native
-	}
-	return p.bonds
+	native, iris keeper.Provider
 }
 
 func (p automatic) RecipeRequirements(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (keeper.RecipeRequirements, error) {
-	return p.forRecipe(r).RecipeRequirements(s, r, t)
+	req, err := p.iris.RecipeRequirements(s, r, t)
+	if err != nil || len(r.Queries) != 0 || len(req.Actions) != 0 {
+		return req, err
+	}
+	return p.native.RecipeRequirements(s, r, t)
 }
 
 func (p automatic) PrepareRecipe(ctx context.Context, s provider.Snapshot, r recipes.Recipe, t *recipes.Tree, results map[uint]*big.Int) ([]provider.Output, error) {
-	return p.forRecipe(r).PrepareRecipe(ctx, s, r, t, results)
+	if len(r.Queries) != 0 {
+		return p.iris.PrepareRecipe(ctx, s, r, t, results)
+	}
+	// Iris proceeds must be claimed through the ledger, not issuer request discovery.
+	req, err := p.iris.RecipeRequirements(s, r, t)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.Actions) != 0 {
+		return p.iris.PrepareRecipe(ctx, s, r, t, results)
+	}
+	return p.native.PrepareRecipe(ctx, s, r, t, results)
 }
 
 // A native claim is one unconditional call with executor-supplied calldata.

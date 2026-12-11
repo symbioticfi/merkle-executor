@@ -90,7 +90,13 @@ fixture sources and deployment evidence boundary.
   `cmd/merkle-executor/testdata/merkl/FixtureThreeF.sol` supplies local test
   contracts only. Its ABI and bytecode are built by the adjacent `generate.py`.
 
-Iris bond claims use the two view methods in [Iris core's IIris.sol](https://github.com/iris-credit/iris-core/blob/d7ca766b50cc98ecade909d969dddc302297aa11/src/interfaces/IIris.sol).
-The provider supplies the pod input only for the standalone Curator bond claim recipe on Ethereum.
-The committed recipe verifies the solver and the settlement fields, derives the full bond amount,
-and pins the MerkleAccount as receiver.
+`abi/Iris.json` vendors `getLoan`, `getPosition`, `claimable` and `claim` from
+[Iris core's IIris.sol](https://github.com/iris-credit/iris-core/blob/d7ca766b50cc98ecade909d969dddc302297aa11/src/interfaces/IIris.sol).
+The provider supports the core in `deployments/1.json` at that revision. It scans
+one CREATE pod per accepted loan from nonce 1 at the pinned snapshot. The three
+getters read caller-independent storage in `src/Iris.sol` and are safe to batch.
+Bond recipes verify the solver and derive the full bond amount; the released
+encoding requires only zero bond requirement while legacy encodings also check
+settlement fields. Proceeds recipes read `claimable` only for tokens from owned
+loans and fill `claim` with the full permitted balance, with both account arguments
+pinned to the MerkleAccount.

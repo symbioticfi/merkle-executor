@@ -93,9 +93,10 @@ again: the strategy interval (at least a minute), doubling with each consecutive
 to an hour.
 
 Built-in integrations cover CoW orders, Liquid Lane consumer RFQ, Merkl proofs
-and standalone claims, native issuer and 3F standalone claims, and isolated Aave
-capacity probing. Other native operations execute through committed recipes. Liquid
-Lane connector acquisition and calldata construction belong to vault-solver.
+and standalone claims, native issuer and 3F standalone claims, Iris released bonds
+and settled proceeds on Ethereum, and isolated Aave capacity probing. Other native
+operations execute through committed recipes. Liquid Lane connector acquisition
+and calldata construction belong to vault-solver.
 See [provider contracts and supported shapes](docs/PROVIDERS.md).
 
 ## Development

@@ -52,8 +52,9 @@ capacity input after replaying the original supply prefix. The recipe still caps
 the actual amount and enforces health.
 
 The isolated [native claim provider](PROVIDERS.md#native-issuer-claims) may discover
-ready claims and fill authorized calldata, returning stateless outputs. Other
-native policy remains in the recipe. Generic code contains no protocol switches.
+ready claims and fill authorized calldata, or supply a loan pod input for the
+exact guarded Iris bond recipe. Both paths return stateless outputs. Other native
+policy remains in the recipe. Generic code contains no protocol switches.
 
 An output can change permitted inputs and masked calldata; it cannot change
 recipe instructions, targets, masks, proofs, native value or caller identity.
