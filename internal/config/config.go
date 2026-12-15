@@ -15,6 +15,7 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 	"github.com/symbioticfi/merkle-executor/sdk/permissions"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
+	"github.com/symbioticfi/merkle-executor/sdk/providers/claims"
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
 )
 
@@ -34,12 +35,13 @@ type Curator struct {
 }
 
 type Chain struct {
-	RPCURL           string   `yaml:"rpcUrl"`
-	BaseRPCURL       string   `yaml:"baseRpcUrl"`
-	WriteRPCURL      string   `yaml:"writeRpcUrl"` // Accepted for existing configuration files.
-	ChainID          uint64   `yaml:"chainId"`
-	BundleRelayURLs  []string `yaml:"bundleRelayUrls"`
-	BundleAuthKeyEnv string   `yaml:"bundleAuthKeyEnv"`
+	RPCURL              string   `yaml:"rpcUrl"`
+	BaseRPCURL          string   `yaml:"baseRpcUrl"`
+	InfiniFiSubgraphURL string   `yaml:"infinifiSubgraphUrl"`
+	WriteRPCURL         string   `yaml:"writeRpcUrl"` // Accepted for existing configuration files.
+	ChainID             uint64   `yaml:"chainId"`
+	BundleRelayURLs     []string `yaml:"bundleRelayUrls"`
+	BundleAuthKeyEnv    string   `yaml:"bundleAuthKeyEnv"`
 }
 type Signer struct {
 	Address string `yaml:"address"`
@@ -82,6 +84,10 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.Chain.BaseRPCURL, err = expandEndpoint(cfg.Chain.BaseRPCURL, "chain.baseRpcUrl")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Chain.InfiniFiSubgraphURL, err = expandEndpoint(cfg.Chain.InfiniFiSubgraphURL, "chain.infinifiSubgraphUrl")
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +148,11 @@ func (c *Config) Validate() error {
 		baseURL, err := url.Parse(c.Chain.BaseRPCURL)
 		if c.Chain.ChainID != 1 || err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") {
 			return errors.New("chain.baseRpcUrl requires an HTTP(S) Base endpoint and Ethereum chainId 1")
+		}
+	}
+	if c.Chain.InfiniFiSubgraphURL != "" {
+		if _, err := claims.NewInfiniFiIndex(c.Chain.InfiniFiSubgraphURL, nil); err != nil || c.Chain.ChainID != 1 {
+			return errors.New("chain.infinifiSubgraphUrl requires a deployment URL ending in its CID and Ethereum chainId 1")
 		}
 	}
 	if c.Signer.Address != "" {

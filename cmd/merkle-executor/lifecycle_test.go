@@ -81,7 +81,7 @@ func TestPlanAndProviderStartupRejectIncompleteInputs(t *testing.T) {
 	if err := (&environment{}).writePlan(&out, keeper.ExecutionPlan{}); err == nil || !strings.Contains(err.Error(), "empty executor batch") || out.Len() != 0 {
 		t.Fatalf("invalid plan: %q %v", &out, err)
 	}
-	ps, err := strategyProviders(provider.Deps{}, nil)
+	ps, err := strategyProviders(provider.Deps{}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "cowswap") || len(ps) != 0 {
 		t.Fatalf("missing chain: %v, %v", ps, err)
 	}

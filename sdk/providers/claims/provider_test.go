@@ -188,7 +188,7 @@ func TestSelectsReadyParetoEpoch(t *testing.T) {
 	for _, method := range []string{"claimDepositRequest", "claimWithdrawRequestForEpoch"} {
 		t.Run(method, func(t *testing.T) {
 			s, r, tree := fixture(t, method, big.NewInt(0))
-			out, err := (&Provider{&chain{t: t, ready: true}}).PrepareRecipe(context.Background(), s, r, tree, nil)
+			out, err := (&Provider{chain: &chain{t: t, ready: true}}).PrepareRecipe(context.Background(), s, r, tree, nil)
 			if err != nil || len(out) != 1 {
 				t.Fatalf("outputs %d: %v", len(out), err)
 			}
@@ -201,7 +201,7 @@ func TestSelectsReadyParetoEpoch(t *testing.T) {
 func TestEmptyIsIdleButFailedRPCIsAnError(t *testing.T) {
 	s, r, tree := fixture(t, "claimWithdrawal", big.NewInt(0))
 	for _, fail := range []bool{false, true} {
-		_, err := (&Provider{&chain{t: t, fail: fail}}).PrepareRecipe(context.Background(), s, r, tree, nil)
+		_, err := (&Provider{chain: &chain{t: t, fail: fail}}).PrepareRecipe(context.Background(), s, r, tree, nil)
 		if err == nil || errors.Is(err, provider.ErrNotReady) == fail {
 			t.Fatalf("fail=%v error=%v", fail, err)
 		}
@@ -243,7 +243,7 @@ func TestSelectsReadyNoonIDsAsIndependentStatelessOutputs(t *testing.T) {
 func TestOnlySingleUnconditionalClaimMatches(t *testing.T) {
 	_, r, tree := fixture(t, "claimWithdrawal", big.NewInt(0))
 	r.Steps = append(r.Steps, r.Steps[0])
-	if _, ok, err := match(r, tree); err != nil || ok {
+	if _, ok, err := match(provider.Snapshot{}, r, tree); err != nil || ok {
 		t.Fatalf("multi-claim recipe matched %v", err)
 	}
 }
@@ -260,7 +260,7 @@ func TestAsyncClaimsSupplyNativeMaximumWithoutRecipeReads(t *testing.T) {
 			if len(r.Queries) != 0 || len(r.Steps) != 1 {
 				t.Fatal("claim recipe contains reads")
 			}
-			p := &Provider{&chain{t: t, ready: true, maximum: big.NewInt(75)}}
+			p := &Provider{chain: &chain{t: t, ready: true, maximum: big.NewInt(75)}}
 			req, err := p.RecipeRequirements(s, r, tree)
 			if err != nil || len(req.Values) != 0 || len(req.Inputs) != 0 || len(req.Actions) != 1 {
 				t.Fatalf("claim must require calldata only: %+v %v", req, err)
@@ -288,7 +288,7 @@ func TestAsyncClaimsStayIdleWithoutEntitlementOrCapacity(t *testing.T) {
 		{t: t, ready: true, maximum: new(big.Int)},
 		{t: t, ready: true, rejectClaim: true},
 	} {
-		out, err := (&Provider{&state}).PrepareRecipe(context.Background(), s, r, tree, nil)
+		out, err := (&Provider{chain: &state}).PrepareRecipe(context.Background(), s, r, tree, nil)
 		if !errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
 			t.Fatalf("unavailable claim: %v %v", out, err)
 		}
@@ -298,7 +298,7 @@ func TestAsyncClaimsStayIdleWithoutEntitlementOrCapacity(t *testing.T) {
 func TestBrokenNativeMaximumFailsPreparation(t *testing.T) {
 	account := common.HexToAddress("0xa1")
 	s, r, tree := fixture(t, "withdraw", big.NewInt(0), account, account)
-	_, err := (&Provider{&chain{t: t, ready: true, failMaximum: true}}).PrepareRecipe(context.Background(), s, r, tree, nil)
+	_, err := (&Provider{chain: &chain{t: t, ready: true, failMaximum: true}}).PrepareRecipe(context.Background(), s, r, tree, nil)
 	if err == nil || errors.Is(err, provider.ErrNotReady) {
 		t.Fatalf("broken maximum was treated as empty: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestOrdinarySynchronousOperationIsNotPreparedAsAClaim(t *testing.T) {
 			}
 			s, r, tree := fixture(t, tc.method, args...)
 			for _, synchronous := range []bool{true, false} {
-				out, err := (&Provider{&chain{t: t, ready: true, synchronous: synchronous}}).PrepareRecipe(t.Context(), s, r, tree, nil)
+				out, err := (&Provider{chain: &chain{t: t, ready: true, synchronous: synchronous}}).PrepareRecipe(t.Context(), s, r, tree, nil)
 				if !synchronous && (tc.receiver != account || tc.owner != (common.Address{}) && tc.owner != account) {
 					if err == nil || err.Error() != "claim recipient or controller is not the account" {
 						t.Fatalf("async claim accepted a foreign receiver/controller: %+v %v", out, err)
@@ -353,7 +353,7 @@ func TestClaimReadPreservesContextCancellationCause(t *testing.T) {
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			s, r, tree := fixture(t, "claimWithdrawal", new(big.Int))
-			p := &Provider{&chain{t: t, readError: errors.Errorf("transport interrupted: %w", cause)}}
+			p := &Provider{chain: &chain{t: t, readError: errors.Errorf("transport interrupted: %w", cause)}}
 			_, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 			if !errors.Is(err, cause) {
 				t.Fatalf("claim read lost cancellation cause: %v", err)
@@ -370,7 +370,7 @@ func (*failedClaimRead) ErrorCode() int { return -32005 }
 func TestClaimReadNamesGetterAndPreservesSafeRPCDiagnostics(t *testing.T) {
 	s, r, tree := fixture(t, "claimWithdrawal", new(big.Int))
 	cause := new(failedClaimRead)
-	p := &Provider{&chain{t: t, readError: cause}}
+	p := &Provider{chain: &chain{t: t, readError: cause}}
 	_, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 	if err == nil || !errors.Is(err, cause) {
 		t.Fatalf("failed claim read lost its cause: %v", err)
@@ -393,7 +393,7 @@ func TestPinnedIDDoesNotPreventOtherReadyIDsFromBeingScanned(t *testing.T) {
 	tree.Leaves[0].Hash, _ = recipes.HashLeaf(tree.Leaves[0])
 	tree.Root = tree.Leaves[0].Hash
 	r.Steps[0] = bytes.ReplaceAll(r.Steps[0], old[:], tree.Root[:])
-	out, err := (&Provider{&chain{t: t, ready: true}}).PrepareRecipe(context.Background(), s, r, tree, nil)
+	out, err := (&Provider{chain: &chain{t: t, ready: true}}).PrepareRecipe(context.Background(), s, r, tree, nil)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("fixed ID: %v %d", err, len(out))
 	}
@@ -412,7 +412,7 @@ func TestFixedNativeAmountMustMatchMaximum(t *testing.T) {
 			tree.Leaves[0].Hash, _ = recipes.HashLeaf(tree.Leaves[0])
 			tree.Root = tree.Leaves[0].Hash
 			r.Steps[0] = bytes.ReplaceAll(r.Steps[0], old[:], tree.Root[:])
-			out, err := (&Provider{&chain{t: t, ready: true, maximum: big.NewInt(75)}}).PrepareRecipe(t.Context(), s, r, tree, nil)
+			out, err := (&Provider{chain: &chain{t: t, ready: true, maximum: big.NewInt(75)}}).PrepareRecipe(t.Context(), s, r, tree, nil)
 			if amount != 75 {
 				if !errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
 					t.Fatalf("fixed amount changed to native maximum: %+v %v", out, err)
@@ -435,7 +435,7 @@ func TestMalformedReadsAndPreflightTransportFailuresAreErrors(t *testing.T) {
 				s, r, tree = fixture(t, "redeem", new(big.Int), account, account)
 			}
 			state := &chain{t: t, ready: true, malformed: method, failClaim: method == "preflight"}
-			out, err := (&Provider{state}).PrepareRecipe(t.Context(), s, r, tree, nil)
+			out, err := (&Provider{chain: state}).PrepareRecipe(t.Context(), s, r, tree, nil)
 			if err == nil || errors.Is(err, provider.ErrNotReady) || len(out) != 0 {
 				t.Fatalf("invalid claim evidence became idle or usable: %+v %v", out, err)
 			}
@@ -487,7 +487,7 @@ func TestEscrowRecipientMustBeTheAccount(t *testing.T) {
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			s, r, tree := fixture(t, tc.method, tc.args...)
-			out, err := (&Provider{&chain{t: t, ready: true}}).PrepareRecipe(t.Context(), s, r, tree, nil)
+			out, err := (&Provider{chain: &chain{t: t, ready: true}}).PrepareRecipe(t.Context(), s, r, tree, nil)
 			if err == nil || !strings.Contains(err.Error(), "recipient") || len(out) != 0 {
 				t.Fatalf("foreign recipient returned outputs %v, error %v", out, err)
 			}
@@ -504,7 +504,7 @@ func TestCodedRevertOnlySkipsUnsupportedEntitlement(t *testing.T) {
 	owner := common.HexToAddress("0xa1")
 	s, r, tree := fixture(t, "redeem", new(big.Int), owner, owner)
 	for _, method := range []string{"claimableRedeemRequest", "maxRedeem"} {
-		p := &Provider{&chain{t: t, ready: true, failGetter: method, readError: codedClaimRevert{}}}
+		p := &Provider{chain: &chain{t: t, ready: true, failGetter: method, readError: codedClaimRevert{}}}
 		out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 		if method == "maxRedeem" {
 			if !errors.Is(err, codedClaimRevert{}) || len(out) != 0 {
@@ -536,7 +536,7 @@ func TestCancellationDuringIssuerDiscovery(t *testing.T) {
 				args = []any{new(big.Int)}
 			}
 			s, r, tree := fixture(t, tc.claim, args...)
-			p := &Provider{&chain{t: t, ready: true, failGetter: tc.getter, readError: context.Canceled}}
+			p := &Provider{chain: &chain{t: t, ready: true, failGetter: tc.getter, readError: context.Canceled}}
 			out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 			if !errors.Is(err, context.Canceled) || len(out) != 0 {
 				t.Fatalf("interrupted %s emitted %+v, err=%v", tc.getter, out, err)
@@ -553,7 +553,7 @@ func (c canceledBatch) BatchRead(context.Context, []protocolio.ReadRequest) ([]p
 
 func TestDiscoveryBatchCancellation(t *testing.T) {
 	s, r, tree := fixture(t, "claimWithdrawal", new(big.Int))
-	p := &Provider{canceledBatch{&chain{t: t, ready: true}}}
+	p := &Provider{chain: canceledBatch{&chain{t: t, ready: true}}}
 	out, err := p.PrepareRecipe(t.Context(), s, r, tree, nil)
 	if !errors.Is(err, context.Canceled) || len(out) != 0 {
 		t.Fatalf("canceled page yielded %+v (%v)", out, err)
