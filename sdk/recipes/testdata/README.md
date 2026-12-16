@@ -1,12 +1,15 @@
 # Recipe fixtures
 
-`curator-infinifi.json` captures the 2026-12-15 InfiniFi compiler worktree
-based on Curator `05e8631fc0fba04ae29b116ae4186f87d47a0bb4` with the pending
-InfiniFi changes. It uses Ethereum `issuerTestDeployments()` and
+`curator-infinifi.json` captures the compiler output from
+[Curator frontend #923](https://github.com/symbioticfi/curator-frontend/pull/923).
+It uses Ethereum `issuerTestDeployments()` and
 `issuerTestFacts()`, a USDC vault, the recorded account and adapter, and
 `redeemOnly` permissions for `iusd-usdc` and `liusd{1,2,4,6,8,13}w-iusd`.
 For each lock, `previewRecipe` compiled a one-step custom `requestRedemption`
-with `amount: {live: "max"}`. iUSD uses the standalone `redemption` template.
+with `amount: {live: "max"}`. The iUSD `redeem` leaf fixes the recipient to the
+account and masks both the amount and `minAssetsOut`. The standalone
+`redemption` template binds `minAssetsOut` to zero by default so the entire
+USDC payout can be queued.
 The `claims` template produced identical `withdraw` bytes for all six locks
 and one `claimRedemption` for iUSD. The fixture keeps each distinct recipe
 and hash plus the permission tree. `TestAnvilInfiniFiLiquidLane` exercises
