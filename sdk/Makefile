@@ -1,9 +1,9 @@
 SHELL := bash
-export GOTOOLCHAIN := go1.27.4
+export GOTOOLCHAIN := go1.27.5
 export GOWORK := off
-GOLANGCI_LINT_VERSION := v2.15.0
-ABIGEN_VERSION := v1.17.10
-ABIGEN_TOOLCHAIN := go1.27.4
+GOLANGCI_LINT_VERSION := v2.16.0
+ABIGEN_VERSION := v1.17.11
+ABIGEN_TOOLCHAIN := go1.27.5
 ABIGEN := $(CURDIR)/.tools/abigen
 .PHONY: check test integration generate verify-lens tools
 generate: tools
