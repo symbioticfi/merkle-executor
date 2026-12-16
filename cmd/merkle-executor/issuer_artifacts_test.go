@@ -17,7 +17,7 @@ func TestIssuerArtifactsMatchSourcePins(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(source)
-	for _, name := range []string{"FixtureShare", "FixtureAsyncIssuer"} {
+	for _, name := range []string{"FixtureShare", "FixtureAsyncIssuer", "FixtureInfiniFi"} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(dir, name+".json"))
 			if err != nil {

@@ -136,10 +136,17 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	if cfg.Signer.Address != "" {
 		sender = common.HexToAddress(cfg.Signer.Address)
 	}
+	var infiniFi *claims.InfiniFiIndex
+	if cfg.Chain.InfiniFiSubgraphURL != "" {
+		infiniFi, err = claims.NewInfiniFiIndex(cfg.Chain.InfiniFiSubgraphURL, httpClient)
+		if err != nil {
+			return nil, err
+		}
+	}
 	strategies := make([]keeper.Strategy, 0, len(cfg.Strategies))
 	for _, sc := range cfg.Strategies {
 		s := keeper.Strategy{Config: keeper.Config{Name: sc, Executor: sc, Account: accounts[common.HexToAddress(sc)].Hex(), Interval: config.DefaultStrategyInterval}}
-		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base)
+		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base, infiniFi)
 		if err != nil {
 			return nil, err
 		}
@@ -150,14 +157,15 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 		close: func() { client.Close(); flush() }}, nil
 }
 
-func strategyProviders(deps provider.Deps, base threef.BaseReader) ([]keeper.Provider, error) {
+func strategyProviders(deps provider.Deps, base threef.BaseReader, infiniFi *claims.InfiniFiIndex) ([]keeper.Provider, error) {
 	var providers []keeper.Provider
 	for _, registration := range []struct {
 		name string
 		new  func(provider.Deps) (keeper.Provider, error)
 	}{
 		{"cowswap", cowswap.NewAutomatic}, {"merkl", merkl.NewAutomatic},
-		{"liquidlane-rfq", liquidlanerfq.NewAutomatic}, {"claims", claims.NewAutomatic},
+		{"liquidlane-rfq", liquidlanerfq.NewAutomatic},
+		{"claims", func(d provider.Deps) (keeper.Provider, error) { return claims.NewAutomaticWithInfiniFi(d, infiniFi) }},
 		{"Aave capacity", func(d provider.Deps) (keeper.Provider, error) { return aave.New(d.Chain) }},
 		{"3F claims", func(d provider.Deps) (keeper.Provider, error) { return threef.NewAutomaticWithBase(d, base) }},
 	} {

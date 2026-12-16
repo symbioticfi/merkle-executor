@@ -8,6 +8,8 @@ chain:
   rpcUrl: http://127.0.0.1:8545
   # Read-only Base endpoint for Base 3F claims.
   # baseRpcUrl: ${BASE_RPC_URL}
+  # Only for liUSD withdrawals. Use the Graph endpoint ending in its deployment CID.
+  # infinifiSubgraphUrl: https://gateway.thegraph.com/api/${THE_GRAPH_API_KEY}/deployments/id/QmcsEY3cTauxc66Bivn3qMo7DCnYsB8n3crSx7ra6kEaCz
 # Required for send mode: choose an absolute fee ceiling for this deployment.
 # txManager:
 #   maxFeeGwei: 30

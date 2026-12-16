@@ -348,3 +348,33 @@ func TestLoadEndpointAndSenderBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestInfiniFiIndexEndpoint(t *testing.T) {
+	endpoint := "https://graph.example/private/deployments/id/Qm" + strings.Repeat("a", 44)
+	t.Setenv("INFINIFI_TEST_URL", endpoint)
+	t.Setenv("INFINIFI_EMPTY_URL", "")
+	for _, tc := range []struct {
+		name, value string
+		valid       bool
+	}{
+		{"configured", "${INFINIFI_TEST_URL}", true},
+		{"empty", "${INFINIFI_EMPTY_URL}", false},
+		{"not a deployment", "https://graph.example/private/latest", false},
+		{"other chain", endpoint, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(validConfig, "signer:", "  infinifiSubgraphUrl: '"+tc.value+"'\nsigner:", 1)
+			if tc.name == "other chain" {
+				raw = strings.Replace(raw, "chainId: 1", "chainId: 8453", 1)
+			}
+			got, err := Load(writeConfig(t, raw))
+			if tc.valid {
+				if err != nil || got.Chain.InfiniFiSubgraphURL != endpoint {
+					t.Fatal("missing InfiniFi endpoint", err)
+				}
+			} else if err == nil || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), "chain.infinifiSubgraphUrl") {
+				t.Fatalf("expected redacted endpoint error, got %v", err)
+			}
+		})
+	}
+}

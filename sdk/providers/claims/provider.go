@@ -24,7 +24,10 @@ var errUnsupportedEntitlement = errors.New("issuer does not support the asynchro
 
 var contractABI = nativeclaims.NewNativeClaims().GetABI()
 
-type Provider struct{ chain provider.Reader }
+type Provider struct {
+	chain    provider.Reader
+	infinifi *InfiniFiIndex
+}
 type candidate struct {
 	Key    string
 	Target common.Address
@@ -35,6 +38,12 @@ type candidate struct {
 }
 
 func NewAutomatic(deps provider.Deps) (keeper.Provider, error) {
+	return NewAutomaticWithInfiniFi(deps, nil)
+}
+
+// NewAutomaticWithInfiniFi adds timestamp discovery for InfiniFi withdrawals.
+// Funded USDC claims need only the chain reader.
+func NewAutomaticWithInfiniFi(deps provider.Deps, index *InfiniFiIndex) (keeper.Provider, error) {
 	if deps.Chain == nil {
 		return nil, errors.New("native claims require chain reader")
 	}
@@ -42,7 +51,7 @@ func NewAutomatic(deps provider.Deps) (keeper.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return automatic{native: &Provider{chain: deps.Chain}, iris: irisClaims}, nil
+	return automatic{native: &Provider{chain: deps.Chain, infinifi: index}, iris: irisClaims}, nil
 }
 
 type automatic struct {
@@ -73,7 +82,7 @@ func (p automatic) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 }
 
 // A native claim is one unconditional call with executor-supplied calldata.
-func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
+func match(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 	actions, err := recipes.ManagedActions(r, t)
 	if err != nil {
 		return candidate{}, false, err
@@ -84,6 +93,9 @@ func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 	a := actions[0]
 	if len(a.Bindings) != 0 || a.Slot.Gate.Source != recipes.Literal || a.Slot.Gate.Value.Cmp(big.NewInt(1)) != 0 || len(a.Leaf.Data) < 4 {
 		return candidate{}, false, nil
+	}
+	if a.Leaf.Target == infiniFiGateway {
+		return matchInfiniFi(s, a)
 	}
 	m, err := contractABI.MethodById(a.Leaf.Data[:4])
 	if err != nil {
@@ -124,15 +136,15 @@ func match(r recipes.Recipe, t *recipes.Tree) (candidate, bool, error) {
 	}
 	return candidate{a.Key, a.Leaf.Target, a.Leaf.Data, a.Leaf.DataMask, name, args}, true, nil
 }
-func (*Provider) RecipeRequirements(_ provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (keeper.RecipeRequirements, error) {
-	c, ok, err := match(r, t)
+func (*Provider) RecipeRequirements(s provider.Snapshot, r recipes.Recipe, t *recipes.Tree) (keeper.RecipeRequirements, error) {
+	c, ok, err := match(s, r, t)
 	if !ok || err != nil {
 		return keeper.RecipeRequirements{}, err
 	}
 	return keeper.RecipeRequirements{Actions: []string{c.Key}}, nil
 }
 func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r recipes.Recipe, t *recipes.Tree, _ map[uint]*big.Int) ([]provider.Output, error) {
-	c, ok, err := match(r, t)
+	c, ok, err := match(s, r, t)
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +153,9 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 	}
 	if err = protocolio.Snapshot(s); err != nil {
 		return nil, err
+	}
+	if c.method == "infiniFiWithdraw" {
+		return p.infiniFiWithdrawals(ctx, s, c)
 	}
 	ids, ready, err := p.ready(ctx, s, c)
 	if err != nil {
@@ -153,10 +168,18 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 		return nil, errors.Errorf("%w: no settled native claims", provider.ErrNotReady)
 	}
 
-	var outputs []provider.Output
 	if ids == nil {
 		ids = []*big.Int{nil}
 	}
+	outputs, err := p.callableClaims(ctx, s, c, ids)
+	if err == nil && len(outputs) == 0 {
+		return nil, errors.Errorf("%w: native claims are not callable", provider.ErrNotReady)
+	}
+	return outputs, err
+}
+
+func (p *Provider) callableClaims(ctx context.Context, s provider.Snapshot, c candidate, ids []*big.Int) ([]provider.Output, error) {
+	var outputs []provider.Output
 	for _, id := range ids {
 		data := bytes.Clone(c.Data)
 		if id != nil {
@@ -188,9 +211,6 @@ func (p *Provider) PrepareRecipe(ctx context.Context, s provider.Snapshot, r rec
 		}
 
 		outputs = append(outputs, provider.Output{Actions: map[string]hexutil.Bytes{c.Key: data}})
-	}
-	if len(outputs) == 0 {
-		return nil, errors.Errorf("%w: native claims are not callable", provider.ErrNotReady)
 	}
 	return outputs, nil
 }
@@ -244,6 +264,8 @@ func (p *Provider) number(ctx context.Context, s provider.Snapshot, target commo
 }
 func (p *Provider) ready(ctx context.Context, s provider.Snapshot, c candidate) ([]*big.Int, bool, error) {
 	switch c.method {
+	case "claimRedemption":
+		return p.infiniFiRedemption(ctx, s)
 	case "deposit", "mint", "withdraw", "redeem":
 		entitlement := "claimableDepositRequest"
 		if c.method == "withdraw" || c.method == "redeem" {
