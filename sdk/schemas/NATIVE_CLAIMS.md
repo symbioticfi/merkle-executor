@@ -2,7 +2,7 @@
 
 `abi/NativeClaims.json` is a manually selected consumer ABI, not a complete issuer
 interface or deployment catalogue. `hack/generate-bindings.sh` generates
-`bindings/nativeclaims/NativeClaims.go` with go-ethereum 1.17.10 `abigen --v2`.
+`bindings/nativeclaims/NativeClaims.go` with go-ethereum 1.17.11 `abigen --v2`.
 The selected JSON SHA-256 is
 `993e6575bc806806cb46eb9a7542b2389a7c39ff7d9553757b2521b4f8513f98`.
 
