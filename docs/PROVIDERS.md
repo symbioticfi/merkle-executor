@@ -292,6 +292,8 @@ one unconditional managed claim with no recipe queries or bindings.
 
 | Claim shape | Discovery and selection |
 | --- | --- |
+| InfiniFi `withdraw(uint256)` | Outstanding liUSD start timestamps with a mature on-chain position and a positive current iUSD balance. |
+| InfiniFi `claimRedemption()` | Any positive funded USDC balance, including partial queue funding. |
 | Noon `claimWithdrawal(uint256)` | Ready owner request IDs, including zero; requests must be positive, mature and unclaimed. |
 | Pareto epoch deposit/withdrawal claim | Owner epochs with entitlement, fixed price and completed pending/prefund processing. |
 | Direct Pareto normal/instant withdrawal | Positive native owner entitlement. |
@@ -313,6 +315,48 @@ by the daemon client) and honor the host operation deadline without silently tru
 native recipes resolve their own reads and amounts through the generic planner.
 The [ABI subset](../sdk/schemas/NATIVE_CLAIMS.md) records exact source pins and
 deliberate limits. It contains no native deployment catalogue.
+
+### InfiniFi Liquid Lane on Ethereum
+
+Only Ethereum gateway `0x3f04b65Ddbd87f9CE0A2e7Eb24d80e7fb87625b5` is
+supported. The stages are independent authorized recipes.
+
+1. The request for a 1, 2, 4, 6, 8 or 13 week liUSD lock approves shares and
+   calls `startUnwinding(shares, epochs)`. The gateway keys one position per
+   account and start timestamp. All six locks share one withdrawal permission.
+2. The standalone withdrawal uses the account's outstanding timestamps from
+   the InfiniFi subgraph. At the recipe block the provider verifies the gateway's
+   locking controller and the module's `positions(keccak256(abi.encode(account,
+   timestamp)))`. Unwinding begins next epoch. Epochs are Unix weeks offset by
+   three days. At or after `toEpoch`, the module's `balanceOf(account, timestamp)`
+   includes rewards and slashing. Only positive balances reach the masked
+   `withdraw(timestamp)` preflight.
+3. The iUSD redemption recipe reads the live account balance, checks the
+   issuer quote, approves the gateway and calls `redeem(account, amount, 0)`.
+   A zero immediate payout permits a queued redemption. An empty balance
+   gates both actions off. The provider supplies no approval or amount.
+4. The provider checks the gateway's redemption controller and reads
+   `userPendingClaims(account)`. It preflights `claimRedemption()` from the
+   MerkleAccount for positive USDC, even if some iUSD remains queued.
+
+Only stage 2 needs Graph. The local `symbiotic-infinifi` manifest builds to
+`QmcsEY3cTauxc66Bivn3qMo7DCnYsB8n3crSx7ra6kEaCz`. Confirm that the deployment
+serves pinned queries before enabling the endpoint in YAML.
+
+```yaml
+chain:
+  infinifiSubgraphUrl: https://gateway.thegraph.com/api/${THE_GRAPH_API_KEY}/deployments/id/QmcsEY3cTauxc66Bivn3qMo7DCnYsB8n3crSx7ra6kEaCz
+```
+
+SDK hosts can pass `claims.NewInfiniFiIndex(endpoint, httpClient)` to
+`claims.NewAutomaticWithInfiniFi(deps, index)`. The index checks the deployment
+CID, block hash, indexing status, owner, stable count and increasing timestamps
+on each 64-row page. Preparation stops on the first page with callable
+withdrawals. Later positions remain discoverable on subsequent ticks. An idle
+result requires exhausting the outstanding positions. Missing configuration,
+a lagging index, malformed or inconsistent pages, and failed reads are errors.
+No latest-block fallback or persisted cursor is used. Both claim kinds still
+require the original proof, executor role and complete simulation.
 
 ### Iris settled proceeds
 

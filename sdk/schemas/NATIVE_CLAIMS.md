@@ -39,6 +39,29 @@ The following source interfaces were checked on 2026-11-08:
   Cancellation claim return values follow this implementation's uint256-returning
   interface; the provider does not decode native claim return data.
 
+## InfiniFi on Ethereum
+
+`abi/InfiniFi.json` is a separate consumer subset generated into
+`bindings/infinifi` by the same script. Its SHA-256 is
+`21f85863d9dffac12ec1a4c30cf0f9e5c6e841198ee398c4b8ad288598703ef6`.
+The following sources were checked on 2026-12-15.
+
+- [Gateway proxy](https://eth.blockscout.com/address/0x3f04b65Ddbd87f9CE0A2e7Eb24d80e7fb87625b5)
+  and [Gateway V4](https://eth.blockscout.com/address/0x750136aC021a7149F0EE38141d0bA920Cca1fC5D?tab=contract)
+  supply `getAddress`, `startUnwinding`, `withdraw(uint256)`, `redeem` and
+  `claimRedemption()`. The caller-only withdrawal overload is the supported one.
+- [UnwindingModule](https://eth.blockscout.com/address/0x7092A43aE5407666C78dBEA657a1891f42b3dFcc?tab=contract)
+  supplies `positions` and `balanceOf`. The [locking controller](https://eth.blockscout.com/address/0x1d95cC100D6Cd9C7BbDbD7Cb328d99b3D6037fF7?tab=contract)
+  holds the immutable module address.
+- [RedeemController](https://eth.blockscout.com/address/0xCb1747E89a43DEdcF4A2b831a0D94859EFeC7601?tab=contract)
+  exposes `userPendingClaims` from the redemption pool. The
+  [protocol source](https://github.com/InfiniFi-Labs/infinifi-protocol/tree/6a950609b82f12fed27c63fcb6fec5430ea7e80d/src)
+  documents epoch, reward, loss and partial funding accounting.
+- [Discovery and configuration](../../docs/PROVIDERS.md#infinifi-liquid-lane-on-ethereum)
+  use the `InfinifiAccount` and `InfinifiUnwind` entities from
+  `merkle-subgraph/schema.infinifi.graphql` and `subgraph.infinifi.yaml`.
+  Only timestamps and bucket lengths come from this index.
+
 ## Deliberate limits and evidence
 
 - [Provider behavior and supported claim shapes](../../docs/PROVIDERS.md#native-issuer-claims)

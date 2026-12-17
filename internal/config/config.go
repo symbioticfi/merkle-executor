@@ -15,17 +15,19 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/parse"
 	"github.com/symbioticfi/merkle-executor/sdk/permissions"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
+	"github.com/symbioticfi/merkle-executor/sdk/providers/claims"
 	"github.com/symbioticfi/merkle-executor/sdk/transaction"
 )
 
 type Config struct {
-	Curator       Curator       `yaml:"curator"`
-	Mode          string        `yaml:"mode"`
-	Chain         Chain         `yaml:"chain"`
-	Signer        Signer        `yaml:"signer"`
-	TxManager     TxManager     `yaml:"txManager"`
-	Observability Observability `yaml:"observability"`
-	Strategies    []string      `yaml:"strategies"`
+	Curator           Curator                  `yaml:"curator"`
+	Mode              string                   `yaml:"mode"`
+	Chain             Chain                    `yaml:"chain"`
+	Signer            Signer                   `yaml:"signer"`
+	TxManager         TxManager                `yaml:"txManager"`
+	Observability     Observability            `yaml:"observability"`
+	Strategies        []string                 `yaml:"strategies"`
+	StrategyIntervals map[string]time.Duration `yaml:"strategyIntervals,omitempty"`
 }
 
 // Curator contains the operator-supplied permission service settings.
@@ -34,12 +36,13 @@ type Curator struct {
 }
 
 type Chain struct {
-	RPCURL           string   `yaml:"rpcUrl"`
-	BaseRPCURL       string   `yaml:"baseRpcUrl"`
-	WriteRPCURL      string   `yaml:"writeRpcUrl"` // Accepted for existing configuration files.
-	ChainID          uint64   `yaml:"chainId"`
-	BundleRelayURLs  []string `yaml:"bundleRelayUrls"`
-	BundleAuthKeyEnv string   `yaml:"bundleAuthKeyEnv"`
+	RPCURL              string   `yaml:"rpcUrl"`
+	BaseRPCURL          string   `yaml:"baseRpcUrl"`
+	InfiniFiSubgraphURL string   `yaml:"infinifiSubgraphUrl"`
+	WriteRPCURL         string   `yaml:"writeRpcUrl"` // Accepted for existing configuration files.
+	ChainID             uint64   `yaml:"chainId"`
+	BundleRelayURLs     []string `yaml:"bundleRelayUrls"`
+	BundleAuthKeyEnv    string   `yaml:"bundleAuthKeyEnv"`
 }
 type Signer struct {
 	Address string `yaml:"address"`
@@ -82,6 +85,10 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.Chain.BaseRPCURL, err = expandEndpoint(cfg.Chain.BaseRPCURL, "chain.baseRpcUrl")
+	if err != nil {
+		return nil, err
+	}
+	cfg.Chain.InfiniFiSubgraphURL, err = expandEndpoint(cfg.Chain.InfiniFiSubgraphURL, "chain.infinifiSubgraphUrl")
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +151,11 @@ func (c *Config) Validate() error {
 			return errors.New("chain.baseRpcUrl requires an HTTP(S) Base endpoint and Ethereum chainId 1")
 		}
 	}
+	if c.Chain.InfiniFiSubgraphURL != "" {
+		if _, err := claims.NewInfiniFiIndex(c.Chain.InfiniFiSubgraphURL, nil); err != nil || c.Chain.ChainID != 1 {
+			return errors.New("chain.infinifiSubgraphUrl requires a deployment URL ending in its CID and Ethereum chainId 1")
+		}
+	}
 	if c.Signer.Address != "" {
 		if _, err := parse.Address(c.Signer.Address); err != nil {
 			return errors.New("signer.address must be a nonzero address when used as an assertion")
@@ -173,5 +185,21 @@ func (c *Config) Validate() error {
 		seen[canonical] = true
 		c.Strategies[i] = canonical
 	}
+	intervals := make(map[string]time.Duration, len(c.StrategyIntervals))
+	for address, interval := range c.StrategyIntervals {
+		executor, err := parse.Address(address)
+		canonical := strings.ToLower(executor.Hex())
+		if err != nil || !seen[canonical] {
+			return errors.New("strategyIntervals must reference configured executor addresses")
+		}
+		if _, duplicate := intervals[canonical]; duplicate {
+			return errors.Errorf("duplicate strategy interval for %s", canonical)
+		}
+		if interval <= 0 {
+			return errors.Errorf("strategy interval for %s must be positive", canonical)
+		}
+		intervals[canonical] = interval
+	}
+	c.StrategyIntervals = intervals
 	return nil
 }

@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix="merkle-issuer-fixtures-") as temporary:
         'optimizer = true\noptimizer_runs = 200\nbytecode_hash = "none"\n'
     )
     subprocess.run(["forge", "build", "--offline", "--root", temporary], check=True)
-    for contract in ("FixtureShare", "FixtureAsyncIssuer"):
+    for contract in ("FixtureShare", "FixtureAsyncIssuer", "FixtureInfiniFi"):
         artifact = json.loads((project / f"out/Fixture.sol/{contract}.json").read_text())
         document = {
             "abi": artifact["abi"],

@@ -191,7 +191,16 @@ func testAnvilIssuerRecipeRequestThenClaim(t *testing.T, discover bool) {
 	defer permissionServer.Close()
 	cfg.Curator.URL = permissionServer.URL + "/api/v1"
 	cfg.Strategies = []string{strings.ToLower(requestExecutor.Hex()), strings.ToLower(claimExecutor.Hex())}
+	cfg.StrategyIntervals = map[string]time.Duration{requestExecutor.Hex(): 6 * time.Hour}
 	path := writeCLIConfig(t, directory, cfg)
+	env, err := openEnvironment(ctx, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.close()
+	if env.strategies[0].Config.Interval != 6*time.Hour || env.strategies[1].Config.Interval != time.Minute {
+		t.Fatal("request interval must leave the claim on its default schedule")
+	}
 	t.Setenv(cfg.Signer.KeyEnv, hex.EncodeToString(crypto.FromECDSA(key)))
 
 	startServiceConfirmationMining(t, ctx, client, caller)

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const validConfig = `curator:
@@ -292,6 +293,36 @@ func TestScalarStrategyAddressSchema(t *testing.T) {
 	}
 }
 
+func TestStrategyIntervals(t *testing.T) {
+	const address = "0xabcdef0000000000000000000000000000000001"
+	const mixed = "0xaBcDeF0000000000000000000000000000000001"
+	const prefix = validConfig + "  - '" + address + "'\nstrategyIntervals:\n"
+	const entry = "  '" + mixed + "': "
+	cfg, err := Load(writeConfig(t, prefix+entry+"6h\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.StrategyIntervals) != 1 || cfg.StrategyIntervals[address] != 6*time.Hour {
+		t.Fatalf("unexpected strategy intervals %v", cfg.StrategyIntervals)
+	}
+	for name, override := range map[string]string{
+		"unknown":   "  '0x0000000000000000000000000000000000000003': 1h",
+		"invalid":   "  '0x1': 1h",
+		"duplicate": entry + "6h\n  '" + address + "': 1h",
+		"zero":      entry + "0s",
+		"negative":  entry + "-1h",
+		"unitless":  entry + "60",
+		"malformed": entry + "six hours",
+		"null":      entry + "null",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, prefix+override+"\n")); err == nil {
+				t.Fatal("invalid strategy interval accepted")
+			}
+		})
+	}
+}
+
 func TestValidateStoresCanonicalAddresses(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validConfig))
 	if err != nil {
@@ -344,6 +375,36 @@ func TestLoadEndpointAndSenderBoundaries(t *testing.T) {
 			tc.change(&input)
 			if err := input.Validate(); err == nil || !strings.Contains(err.Error(), tc.field) {
 				t.Fatalf("validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestInfiniFiIndexEndpoint(t *testing.T) {
+	endpoint := "https://graph.example/private/deployments/id/Qm" + strings.Repeat("a", 44)
+	t.Setenv("INFINIFI_TEST_URL", endpoint)
+	t.Setenv("INFINIFI_EMPTY_URL", "")
+	for _, tc := range []struct {
+		name, value string
+		valid       bool
+	}{
+		{"configured", "${INFINIFI_TEST_URL}", true},
+		{"empty", "${INFINIFI_EMPTY_URL}", false},
+		{"not a deployment", "https://graph.example/private/latest", false},
+		{"other chain", endpoint, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(validConfig, "signer:", "  infinifiSubgraphUrl: '"+tc.value+"'\nsigner:", 1)
+			if tc.name == "other chain" {
+				raw = strings.Replace(raw, "chainId: 1", "chainId: 8453", 1)
+			}
+			got, err := Load(writeConfig(t, raw))
+			if tc.valid {
+				if err != nil || got.Chain.InfiniFiSubgraphURL != endpoint {
+					t.Fatal("missing InfiniFi endpoint", err)
+				}
+			} else if err == nil || strings.Contains(err.Error(), "private") || !strings.Contains(err.Error(), "chain.infinifiSubgraphUrl") {
+				t.Fatalf("expected redacted endpoint error, got %v", err)
 			}
 		})
 	}
