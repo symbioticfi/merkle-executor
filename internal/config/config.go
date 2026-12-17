@@ -20,13 +20,14 @@ import (
 )
 
 type Config struct {
-	Curator       Curator       `yaml:"curator"`
-	Mode          string        `yaml:"mode"`
-	Chain         Chain         `yaml:"chain"`
-	Signer        Signer        `yaml:"signer"`
-	TxManager     TxManager     `yaml:"txManager"`
-	Observability Observability `yaml:"observability"`
-	Strategies    []string      `yaml:"strategies"`
+	Curator           Curator                  `yaml:"curator"`
+	Mode              string                   `yaml:"mode"`
+	Chain             Chain                    `yaml:"chain"`
+	Signer            Signer                   `yaml:"signer"`
+	TxManager         TxManager                `yaml:"txManager"`
+	Observability     Observability            `yaml:"observability"`
+	Strategies        []string                 `yaml:"strategies"`
+	StrategyIntervals map[string]time.Duration `yaml:"strategyIntervals,omitempty"`
 }
 
 // Curator contains the operator-supplied permission service settings.
@@ -184,5 +185,21 @@ func (c *Config) Validate() error {
 		seen[canonical] = true
 		c.Strategies[i] = canonical
 	}
+	intervals := make(map[string]time.Duration, len(c.StrategyIntervals))
+	for address, interval := range c.StrategyIntervals {
+		executor, err := parse.Address(address)
+		canonical := strings.ToLower(executor.Hex())
+		if err != nil || !seen[canonical] {
+			return errors.New("strategyIntervals must reference configured executor addresses")
+		}
+		if _, duplicate := intervals[canonical]; duplicate {
+			return errors.Errorf("duplicate strategy interval for %s", canonical)
+		}
+		if interval <= 0 {
+			return errors.Errorf("strategy interval for %s must be positive", canonical)
+		}
+		intervals[canonical] = interval
+	}
+	c.StrategyIntervals = intervals
 	return nil
 }

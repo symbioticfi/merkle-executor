@@ -39,6 +39,12 @@ logged to stderr in strategy order while healthy calldata remains on stdout.
 `run` continuously drives transaction and external settlement work until stopped;
 stopping discards RAM tracking when the process exits.
 
+In send mode each executor waits one minute after successful settlement before
+it can run again. To change this cooldown for individual executors, map their
+quoted addresses from `strategies` to positive Go durations such as `6h` in
+`strategyIntervals`. Idle checks do not start a cooldown. Restarting the process
+clears all cooldowns.
+
 When configured, `/healthz`, `/readyz` and `/metrics` expose process health and
 keeper outcomes. Readiness reflects the latest iteration. `version` prints build
 metadata. There are no offline checkpoint commands.
@@ -88,9 +94,10 @@ replacements use the same nonce. Shutdown drains admitted work before RPC closes
 An unknown consumed nonce retains ownership until its exact receipt is found. After a
 canonical successful receipt, native work finishes and optional external tasks
 continue with their original order identity. External tasks reserve their account.
-A confirmed reverted batch puts every selected executor on a backoff before it is tried
-again: the strategy interval (at least a minute), doubling with each consecutive revert up
-to an hour.
+After a confirmed revert, each selected executor waits at least its configured
+interval. The retry delay starts at that interval or one minute, whichever is
+longer, and doubles on consecutive reverts up to one hour. Intervals longer
+than an hour stay in effect.
 
 Built-in integrations cover CoW orders, Liquid Lane consumer RFQ, Merkl proofs
 and standalone claims, native issuer and 3F standalone claims, Iris settled proceeds

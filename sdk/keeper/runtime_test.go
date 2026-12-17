@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -453,6 +454,42 @@ func TestRAMRevertRetriesAfterBackoff(t *testing.T) {
 	}
 	if _, counted := k.reverts["one"]; counted {
 		t.Fatal("a confirmed transaction kept the revert count")
+	}
+}
+
+func TestKeeperHonorsLongStrategyInterval(t *testing.T) {
+	for name, reverted := range map[string]bool{"settled": false, "reverted": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k, planner, sender := runtimeHarness(t)
+				k.Strategies[0].Config.Interval = 6 * time.Hour
+				if err := k.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				sender.result = confirmedResult()
+				sender.result.Reverted = reverted
+				if err := k.Tick(t.Context()); (err != nil) != reverted {
+					t.Fatalf("unexpected confirmation outcome: %v", err)
+				}
+				addRuntimeStrategy(t, k, planner, "claim", 0x11, 0x21)
+				k.Strategies[1].Config.Interval = time.Minute
+				time.Sleep(2 * time.Hour)
+				if err := k.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(planner.visits[len(planner.visits)-1], []string{"claim"}) {
+					t.Fatalf("only the claim should be eligible, got %v", planner.visits)
+				}
+				sender.result = confirmedResult()
+				time.Sleep(4 * time.Hour)
+				if err := k.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(planner.visits[len(planner.visits)-1], []string{"one"}) {
+					t.Fatalf("executor should be eligible after six hours, got %v", planner.visits)
+				}
+			})
+		})
 	}
 }
 

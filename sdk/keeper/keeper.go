@@ -274,7 +274,9 @@ func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.Execution
 	for _, member := range plan.Members {
 		if result.Reverted {
 			k.reverts[member.Name]++
-			k.next[member.Name] = time.Now().Add(revertBackoff(k.interval(member.Name), k.reverts[member.Name]))
+			interval := k.interval(member.Name)
+			// The backoff cap must never shorten a longer strategy interval.
+			k.next[member.Name] = time.Now().Add(max(interval, revertBackoff(interval, k.reverts[member.Name])))
 			k.observe(member.Name, errors.New("execution reverted"))
 			continue
 		}

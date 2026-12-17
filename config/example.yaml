@@ -18,3 +18,6 @@ observability:
   addr: 127.0.0.1:9090
 strategies:
   - '0x0000000000000000000000000000000000000002'
+# Optional cooldown after settlement in send mode. Other executors keep the one-minute default.
+# strategyIntervals:
+#   '0x0000000000000000000000000000000000000002': 6h
