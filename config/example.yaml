@@ -16,7 +16,7 @@ chain:
 #   maxGas: 16777216 # Default; override only for the deployment's chain rules.
 #   # Optional, set together: hold ready work while the base fee is above the target, up to the wait.
 #   targetBaseFeeGwei: 0.1
-#   maxFeeWait: 12h
+#   maxFeeWait: 3h
 observability:
   addr: 127.0.0.1:9090
 strategies:
