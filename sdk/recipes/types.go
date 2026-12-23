@@ -53,6 +53,7 @@ type Snapshot struct {
 	Sender                    common.Address `json:"-"` // Optional transaction origin for simulation.
 	RecipeHash, Root          common.Hash
 	RecipeBlock               uint64
+	MinimumMove               uint64 `json:"-"` // Optional; see HasWork.
 }
 
 type Value struct {

@@ -28,6 +28,7 @@ type Config struct {
 	Observability     Observability            `yaml:"observability"`
 	Strategies        []string                 `yaml:"strategies"`
 	StrategyIntervals map[string]time.Duration `yaml:"strategyIntervals,omitempty"`
+	StrategyMinimums  map[string]uint64        `yaml:"strategyMinimums,omitempty"`
 }
 
 // Curator contains the operator-supplied permission service settings.
@@ -185,21 +186,28 @@ func (c *Config) Validate() error {
 		seen[canonical] = true
 		c.Strategies[i] = canonical
 	}
-	intervals := make(map[string]time.Duration, len(c.StrategyIntervals))
-	for address, interval := range c.StrategyIntervals {
+	if c.StrategyIntervals, err = strategyOverrides("strategyIntervals", c.StrategyIntervals, seen); err != nil {
+		return err
+	}
+	c.StrategyMinimums, err = strategyOverrides("strategyMinimums", c.StrategyMinimums, seen)
+	return err
+}
+
+func strategyOverrides[V time.Duration | uint64](field string, values map[string]V, strategies map[string]bool) (map[string]V, error) {
+	overrides := make(map[string]V, len(values))
+	for address, value := range values {
 		executor, err := parse.Address(address)
 		canonical := strings.ToLower(executor.Hex())
-		if err != nil || !seen[canonical] {
-			return errors.New("strategyIntervals must reference configured executor addresses")
+		if err != nil || !strategies[canonical] {
+			return nil, errors.Errorf("%s must reference configured executor addresses", field)
 		}
-		if _, duplicate := intervals[canonical]; duplicate {
-			return errors.Errorf("duplicate strategy interval for %s", canonical)
+		if _, duplicate := overrides[canonical]; duplicate {
+			return nil, errors.Errorf("duplicate %s entry for %s", field, canonical)
 		}
-		if interval <= 0 {
-			return errors.Errorf("strategy interval for %s must be positive", canonical)
+		if value <= 0 {
+			return nil, errors.Errorf("%s entry for %s must be positive", field, canonical)
 		}
-		intervals[canonical] = interval
+		overrides[canonical] = value
 	}
-	c.StrategyIntervals = intervals
-	return nil
+	return overrides, nil
 }

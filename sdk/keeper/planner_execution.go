@@ -53,6 +53,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			failures[strategies[i].Config.Name] = result.Err
 			continue
 		}
+		discovered[i].Prepared.Snapshot.MinimumMove = strategies[i].Config.MinimumMove
 		if block == nil {
 			block = new(big.Int).SetUint64(result.Prepared.Snapshot.BlockNumber)
 		}
