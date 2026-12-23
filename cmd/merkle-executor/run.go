@@ -147,7 +147,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	strategies := make([]keeper.Strategy, 0, len(cfg.Strategies))
 	for _, sc := range cfg.Strategies {
 		interval := cmp.Or(cfg.StrategyIntervals[sc], config.DefaultStrategyInterval)
-		s := keeper.Strategy{Config: keeper.Config{Name: sc, Executor: sc, Account: accounts[common.HexToAddress(sc)].Hex(), Interval: interval}}
+		s := keeper.Strategy{Config: keeper.Config{Name: sc, Executor: sc, Account: accounts[common.HexToAddress(sc)].Hex(), Interval: interval, MinimumMove: cfg.StrategyMinimums[sc]}}
 		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base, infiniFi)
 		if err != nil {
 			return nil, err

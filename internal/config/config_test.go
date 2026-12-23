@@ -323,6 +323,31 @@ func TestStrategyIntervals(t *testing.T) {
 	}
 }
 
+func TestStrategyMinimums(t *testing.T) {
+	const address = "0xabcdef0000000000000000000000000000000001"
+	const prefix = validConfig + "  - '" + address + "'\nstrategyMinimums:\n"
+	cfg, err := Load(writeConfig(t, prefix+"  '0xaBcDeF0000000000000000000000000000000001': 1000000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.StrategyMinimums) != 1 || cfg.StrategyMinimums[address] != 1000000 {
+		t.Fatalf("unexpected strategy minimums %v", cfg.StrategyMinimums)
+	}
+	for name, override := range map[string]string{
+		"unknown":    "  '0x0000000000000000000000000000000000000003': 1",
+		"zero":       "  '" + address + "': 0",
+		"negative":   "  '" + address + "': -1",
+		"fractional": "  '" + address + "': 0.5",
+		"overflow":   "  '" + address + "': 20000000000000000000",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, prefix+override+"\n")); err == nil {
+				t.Fatal("invalid strategy minimum accepted")
+			}
+		})
+	}
+}
+
 func TestValidateStoresCanonicalAddresses(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validConfig))
 	if err != nil {

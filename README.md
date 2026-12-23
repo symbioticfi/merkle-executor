@@ -45,6 +45,13 @@ quoted addresses from `strategies` to positive Go durations such as `6h` in
 `strategyIntervals`. Idle checks do not start a cooldown. Restarting the process
 clears all cooldowns.
 
+`strategyMinimums` maps the addresses of Rebalance and Allocate idle executors to
+the smallest move worth a transaction, in base units of the moved asset
+(`1000000` is 1 USDC). The executor stays idle while every deposit and withdrawal
+it would make is smaller. Once one reaches the minimum, the whole recipe runs,
+smaller moves included. Leave it unset for other recipes, whose gates may not be
+amounts.
+
 When configured, `/healthz`, `/readyz` and `/metrics` expose process health and
 keeper outcomes. Readiness reflects the latest iteration. `version` prints build
 metadata. There are no offline checkpoint commands.

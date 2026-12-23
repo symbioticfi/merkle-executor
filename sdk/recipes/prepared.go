@@ -443,7 +443,7 @@ func validatePreparedBatch(ctx context.Context, reader Reader, prepared []Prepar
 			if err = VerifyResults(call.Data, results[i], witnesses[i]); err != nil {
 				return &MemberError{Index: i, Err: err}
 			}
-			work, e := HasWork(call.Data, results[i])
+			work, e := hasWork(call.Data, results[i], prepared[i].Snapshot.MinimumMove)
 			if e != nil {
 				return &MemberError{Index: i, Err: e}
 			}

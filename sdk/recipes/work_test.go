@@ -59,6 +59,45 @@ func TestHasWork(t *testing.T) {
 	}
 }
 
+func TestMinimumMove(t *testing.T) {
+	leaf := common.HexToHash("0x1234")
+	read := step(Read, pack(t, readArgs, literal(0)))
+	query := pack(t, queryArgs, common.HexToAddress("0x5678"), []byte{1, 2, 3, 4}, []*big.Int{}, literal(0))
+	approve := step(Approve, pack(t, approveArgs, result(0), common.HexToAddress("0x5678"), common.HexToAddress("0x9876"), [32]byte(leaf)))
+	moves := [][]byte{read, read, approve, manageStep(t, leaf, result(0), nil), manageStep(t, leaf, result(1), nil)}
+	fixed := [][]byte{read, read, manageStep(t, leaf, literal(1), nil)}
+	for _, tc := range []struct {
+		name          string
+		steps         [][]byte
+		first, second int64
+		minimum       uint64
+		work          bool
+	}{
+		{"both below", moves, 99, 99, 100, false},
+		{"one reaches", moves, 1, 100, 100, true},
+		{"disabled", moves, 1, 0, 0, true},
+		{"nothing to move", moves, 0, 0, 100, false},
+		{"fixed gate is not an amount", fixed, 0, 0, 100, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := len(tc.steps) - 2
+			calldata, err := executorABI.TryPackExecute([][]byte{query}, tc.steps, nil, make([][]byte, runtime))
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := make([]*big.Int, len(tc.steps))
+			for i := range values {
+				values[i] = new(big.Int)
+			}
+			values[0], values[1] = big.NewInt(tc.first), big.NewInt(tc.second)
+			returned := pack(t, executorABI.GetABI().Methods["execute"].Outputs, values)
+			if work, err := hasWork(calldata, returned, tc.minimum); err != nil || work != tc.work {
+				t.Fatalf("work=%v error=%v, want %v", work, err, tc.work)
+			}
+		})
+	}
+}
+
 func TestHasWorkRejectsMalformedSimulation(t *testing.T) {
 	calldata, err := executorABI.TryPackExecute(nil, nil, nil, nil)
 	if err != nil {
