@@ -169,11 +169,7 @@ func testServiceCaller(t *testing.T, mode string) {
 	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
 		t.Fatal(err)
 	}
-	expectedMembers := 2
-	if mode != "delegated" {
-		expectedMembers = 1
-	}
-	if plan.To != authority || len(plan.Plan.Members) != expectedMembers {
+	if plan.To != authority || len(plan.Plan.Members) != 2 {
 		t.Fatal("plan omitted idle executor activated by predecessor")
 	}
 	if nonce, err := client.NonceAt(ctx, caller, nil); err != nil || nonce != 0 {
@@ -184,13 +180,9 @@ func testServiceCaller(t *testing.T, mode string) {
 	runService(t, ctx, path, "ok", 2)
 	transaction := serviceTransaction(t, ctx, client, caller, 0)
 	if transaction.To() == nil || *transaction.To() != authority || !bytes.Equal(transaction.Data(), plan.Data) {
-		t.Fatal("not the planned self-transaction")
+		t.Fatal("not the planned transaction")
 	}
-	expectedNonce := uint64(1)
-	if mode != "delegated" {
-		expectedNonce = 2
-	}
-	if nonce, err := client.NonceAt(ctx, caller, nil); err != nil || nonce != expectedNonce {
+	if nonce, err := client.NonceAt(ctx, caller, nil); err != nil || nonce != 1 {
 		t.Fatalf("expected one transaction: nonce %d, %v", nonce, err)
 	}
 	amount, err := client.CallContract(ctx, ethereum.CallMsg{To: &token, Data: erc20.NewERC20().PackBalanceOf(recipient)}, nil)

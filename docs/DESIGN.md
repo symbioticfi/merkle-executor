@@ -176,9 +176,10 @@ an immediate grant, and wraps a single unchanged payload in
 existing execute-only grant also authorizes batching.
 The daemon sets `Planner.Sender` from the optional `signer.address` (defaulting
 to the discovered caller) and checks the sending key against it. Forwarded plans
-admit one executor per transaction, retaining same-executor batches; other ready
-executors remain eligible on later ticks. `ValidatePreparedBatchForSender` checks
-fresh identity and roles, the immediate grant, and the exact outer envelope
+put every ready executor in one atomic manager `multicall`, so an earlier claim can
+fund a later recipe. A member that would revert is left out by the same prefix search
+as delegated batches. `ValidatePreparedBatchForSender` checks fresh identity and
+roles, each executor's immediate grant, and the exact outer envelope
 from the signing EOA. Because the manager ABI omits inner results, an RPC-only
 probe at the manager address collects the executor results for witness and
 work checks. Calls back into the manager use its original runtime and state.
