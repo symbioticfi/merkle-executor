@@ -22,6 +22,7 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/chain"
 	"github.com/symbioticfi/merkle-executor/sdk/keeper"
 	"github.com/symbioticfi/merkle-executor/sdk/permissions"
+	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 	"github.com/symbioticfi/merkle-executor/sdk/provider"
 	"github.com/symbioticfi/merkle-executor/sdk/providers/aave"
 	"github.com/symbioticfi/merkle-executor/sdk/providers/claims"
@@ -261,6 +262,9 @@ func pollKeeper(ctx context.Context, k *keeper.Keeper, metrics *observability.Me
 	}
 }
 
+// Recipe work is not urgent: bid a low recent tip and let replacements raise it.
+var recipeFees = transaction.FeeHistoryPolicy{BlockCount: 20, RewardPercentile: 25, MinPriorityFeeWei: 1_000_000, MaxPriorityFeeWei: 100_000_000}
+
 func newKeeper(env *environment, reg prometheus.Registerer) (*keeper.Keeper, *transaction.Manager, error) {
 	k := &keeper.Keeper{Planner: env.planner, Strategies: env.strategies, Mode: env.cfg.Mode, OperationTimeout: config.DefaultOperationTimeout, Log: env.log}
 	var manager *transaction.Manager
@@ -298,7 +302,26 @@ func newKeeper(env *environment, reg prometheus.Registerer) (*keeper.Keeper, *tr
 		if err != nil {
 			return nil, nil, errors.Errorf("register transaction metrics: %w", err)
 		}
-		k.Sender = manager.Sender("merkle-executor")
+		sending := manager.Sender("merkle-executor")
+		sending.FeeHistoryPolicy = recipeFees
+		k.Sender = sending
+		target, err := env.cfg.TxManager.TargetBaseFeeWei()
+		if err != nil {
+			return nil, nil, err
+		}
+		if target.Sign() != 0 {
+			k.MaxFeeWait = env.cfg.TxManager.MaxFeeWait
+			k.FeeReady = func(ctx context.Context) (bool, error) {
+				header, err := env.client.HeaderByNumber(ctx, nil)
+				if err != nil {
+					return false, protocolio.Failure("read base fee", err)
+				}
+				if header == nil || header.BaseFee == nil {
+					return false, errors.New("latest header has no base fee")
+				}
+				return header.BaseFee.Cmp(target) <= 0, nil
+			}
+		}
 	}
 	return k, manager, nil
 }

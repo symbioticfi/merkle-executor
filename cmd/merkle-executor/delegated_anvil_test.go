@@ -176,6 +176,16 @@ func testServiceCaller(t *testing.T, mode string) {
 		t.Fatal("plan submitted a transaction")
 	}
 	t.Setenv(cfg.Signer.KeyEnv, hex.EncodeToString(crypto.FromECDSA(key)))
+	if mode == "immediate" {
+		// One wei is below Anvil's base fee floor, so ready work must stay held.
+		cfg.TxManager.TargetBaseFeeGwei, cfg.TxManager.MaxFeeWait = 1e-9, time.Hour
+		runService(t, ctx, writeCLIConfig(t, t.TempDir(), cfg), "idle", 2)
+		if nonce, err := client.NonceAt(ctx, caller, nil); err != nil || nonce != 0 {
+			t.Fatalf("held work was sent: nonce %d, %v", nonce, err)
+		}
+		cfg.TxManager.TargetBaseFeeGwei = 30
+		path = writeCLIConfig(t, t.TempDir(), cfg)
+	}
 	startServiceConfirmationMining(t, ctx, client, caller)
 	runService(t, ctx, path, "ok", 2)
 	transaction := serviceTransaction(t, ctx, client, caller, 0)

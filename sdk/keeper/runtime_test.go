@@ -493,6 +493,62 @@ func TestKeeperHonorsLongStrategyInterval(t *testing.T) {
 	}
 }
 
+func TestKeeperHoldsReadyWorkForLowerFees(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k, planner, sender := runtimeHarness(t)
+		ready, feeErr := false, error(nil)
+		k.FeeReady, k.MaxFeeWait = func(context.Context) (bool, error) { return ready, feeErr }, 12*time.Hour
+		outcomes := map[string]string{}
+		k.Observe = func(name, outcome string) { outcomes[name] = outcome }
+		tick := func(sent int) {
+			t.Helper()
+			if err := k.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if len(sender.requests) != sent {
+				t.Fatalf("sent %d transactions, want %d", len(sender.requests), sent)
+			}
+		}
+		work := planner.plans
+		planner.failures = map[string]error{"broken": errors.New("broken")}
+		k.Strategies = append(k.Strategies, Strategy{Config: Config{Name: "broken", Executor: common.Address{9}.Hex(), Account: common.Address{8}.Hex()}})
+		if err := k.Tick(t.Context()); err == nil || onlyNotReady(err) || outcomes["one"] != "idle" || outcomes["broken"] != "error" {
+			t.Fatalf("holding work hid another failure: %v, %v", err, outcomes)
+		}
+		planner.failures, k.Strategies = nil, k.Strategies[:1]
+		time.Sleep(11 * time.Hour)
+		tick(0)
+		// Vanished work resets the wait for whatever becomes ready next.
+		planner.plans = nil
+		tick(0)
+		planner.plans = work
+		time.Sleep(2 * time.Hour)
+		tick(0)
+		feeErr = errors.New("rpc down")
+		if err := k.Tick(t.Context()); !errors.Is(err, feeErr) || len(sender.requests) != 0 {
+			t.Fatalf("unreadable fees must fail the tick without sending: %v", err)
+		}
+		feeErr = nil
+		time.Sleep(12*time.Hour - time.Second)
+		tick(0)
+		time.Sleep(time.Second)
+		tick(1)
+		if outcomes["one"] != "idle" {
+			t.Fatal("submission was observed before settlement")
+		}
+		// The next work is held again, then sent as soon as fees fall.
+		sender.result = confirmedResult()
+		planner.plans = nil
+		tick(1)
+		time.Sleep(2 * time.Hour)
+		tick(1)
+		planner.plans = work
+		tick(1)
+		ready = true
+		tick(2)
+	})
+}
+
 func TestRevertBackoff(t *testing.T) {
 	for _, tc := range []struct {
 		interval time.Duration

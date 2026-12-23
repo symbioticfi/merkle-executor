@@ -28,6 +28,7 @@ func TestPriceWithFeeHistoryPolicy(t *testing.T) {
 		rewards []int64
 		wantTip int64
 		wantCap int64
+		minimum uint64
 	}{
 		{
 			name:    "lower median of historical Iris signing window",
@@ -36,6 +37,8 @@ func TestPriceWithFeeHistoryPolicy(t *testing.T) {
 			wantCap: 406_941_979,
 		},
 		{name: "zero median uses one wei", rewards: []int64{5, 0}, wantTip: 1, wantCap: 406_938_867},
+		{name: "low median is raised to the minimum", rewards: []int64{5, 0}, wantTip: 1_000_000, wantCap: 407_938_866, minimum: 1_000_000},
+		{name: "minimum above maximum is invalid", rewards: []int64{5}, minimum: 100_000_001},
 		{name: "high median is capped", rewards: []int64{1e9}, wantTip: 100_000_000, wantCap: 506_938_866},
 		{name: "negative reward is invalid", rewards: []int64{-1}},
 		{name: "no rewards is invalid"},
@@ -46,6 +49,8 @@ func TestPriceWithFeeHistoryPolicy(t *testing.T) {
 			for _, reward := range tc.rewards {
 				history.Reward = append(history.Reward, []*big.Int{big.NewInt(reward)})
 			}
+			policy := policy
+			policy.MinPriorityFeeWei = tc.minimum
 			m := Manager{backend: feeHistoryBackend{newPracticalChain(), history}, feeLimit: big.NewInt(100e9)}
 			got, _, err := m.price(t.Context(), Request{FeeHistoryPolicy: policy}, fees{})
 			if tc.wantTip == 0 {

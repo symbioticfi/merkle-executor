@@ -83,10 +83,12 @@ type ExecutionResult struct {
 // Sender retains the keeper's request ticket; signing and observation belong to Manager.
 type Sender struct {
 	Deadline func() time.Time
-	mu       sync.Mutex
-	manager  *Manager
-	name     string
-	active   *work
+	// FeeHistoryPolicy prices this sender's requests; zero uses the default policy.
+	FeeHistoryPolicy FeeHistoryPolicy
+	mu               sync.Mutex
+	manager          *Manager
+	name             string
+	active           *work
 }
 
 func (m *Manager) Sender(name string) *Sender { return &Sender{manager: m, name: name} }
@@ -118,7 +120,7 @@ func (s *Sender) Submit(ctx context.Context, req ExecutionRequest) error {
 	return ctx.Err()
 }
 func (s *Sender) request(req ExecutionRequest) Request {
-	return Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name, OptimizeAccessList: true}
+	return Request{To: req.To, Data: req.Data, Deadline: req.Deadline, Label: "execute_recipe", Solver: s.name, FeeHistoryPolicy: s.FeeHistoryPolicy, OptimizeAccessList: true}
 }
 func (s *Sender) Poll(ctx context.Context) (*ExecutionResult, error) {
 	s.mu.Lock()

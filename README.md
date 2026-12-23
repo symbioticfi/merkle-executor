@@ -52,6 +52,13 @@ it would make is smaller. Once one reaches the minimum, the whole recipe runs,
 smaller moves included. Leave it unset for other recipes, whose gates may not be
 amounts.
 
+Set `txManager.targetBaseFeeGwei` and `txManager.maxFeeWait` together to save gas.
+Ready work then waits, reported as idle, until the latest base fee is at or below
+the target. After the maximum wait it is sent at the current price. The wait applies
+to every executor and restarts with the process, so leave it unset for urgent work.
+Each send starts with a low recent tip, at least 0.001 gwei; replacements raise it
+every 30 seconds until it is included.
+
 When configured, `/healthz`, `/readyz` and `/metrics` expose process health and
 keeper outcomes. Readiness reflects the latest iteration. `version` prints build
 metadata. There are no offline checkpoint commands.
