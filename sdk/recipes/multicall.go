@@ -119,6 +119,7 @@ type execution struct {
 	inputs     []*big.Int
 	runtime    [][]byte
 	inspection Inspection
+	minimum    uint64
 }
 
 func decodeExecution(call []byte) (execution, error) {
@@ -300,6 +301,7 @@ func BatchExecution(ctx context.Context, reader BatchReader, snapshot Snapshot, 
 	if err != nil {
 		return nil, err
 	}
+	decoded.minimum = snapshot.MinimumMove
 	if len(decoded.inputs) != 0 || len(decoded.inspection.Inputs) != 0 {
 		return bytes.Clone(call), nil
 	}

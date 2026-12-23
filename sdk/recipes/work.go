@@ -1,6 +1,8 @@
 package recipes
 
 import (
+	"math/big"
+
 	"github.com/go-errors/errors"
 )
 
@@ -18,6 +20,13 @@ const (
 // approvals and calls with zero-valued arguments. Every instruction and the
 // complete result vector are checked before returning a work decision.
 func HasWork(calldata, returned []byte) (bool, error) {
+	return hasWork(calldata, returned, 0)
+}
+
+// hasWork with a positive minimum ignores approvals and any Manage whose
+// result gate is below it. The minimum only has meaning for recipes that gate
+// each move on its amount.
+func hasWork(calldata, returned []byte, minimum uint64) (bool, error) {
 	calls, results, err := executionResults(calldata, returned)
 	if err != nil {
 		return false, err
@@ -28,6 +37,7 @@ func HasWork(calldata, returned []byte) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		decoded.minimum = minimum
 		active, err := decoded.work(results[i])
 		if err != nil {
 			return false, err
@@ -50,9 +60,12 @@ func (e execution) work(returned []byte) (executionWork, error) {
 		skipped = make(map[uint]bool)
 	}
 	work := noWork
+	minimum := new(big.Int).SetUint64(e.minimum)
 	for _, slot := range e.inspection.Slots {
 		if slot.Operation == Approve {
-			work = max(work, approvalWork)
+			if e.minimum == 0 {
+				work = max(work, approvalWork)
+			}
 			continue
 		}
 		gate := slot.Gate.Value
@@ -69,7 +82,7 @@ func (e execution) work(returned []byte) (executionWork, error) {
 			if missingInputs {
 				skipped[slot.StepIndex] = true
 			}
-		} else if len(slot.Leaves) != 0 {
+		} else if len(slot.Leaves) != 0 && (slot.Gate.Source != Result || gate.Cmp(minimum) >= 0) {
 			work = actionWork
 		}
 	}

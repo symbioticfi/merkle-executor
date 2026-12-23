@@ -21,3 +21,7 @@ strategies:
 # Optional cooldown after settlement in send mode. Other executors keep the one-minute default.
 # strategyIntervals:
 #   '0x0000000000000000000000000000000000000002': 6h
+# Optional smallest move worth a transaction, in base units of the moved asset (1 USDC here).
+# Only for Rebalance and Allocate idle recipes.
+# strategyMinimums:
+#   '0x0000000000000000000000000000000000000002': 1000000
