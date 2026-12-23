@@ -55,6 +55,7 @@ type FeeHistoryPolicy struct {
 	BlockCount        uint64
 	RewardPercentile  float64
 	MaxPriorityFeeWei uint64
+	MinPriorityFeeWei uint64
 }
 
 type Request struct {
