@@ -46,7 +46,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 		return batch, err
 	}
 	reader, supportsBatch := p.Chain.(recipes.BatchReader)
-	delegated := false
+	atomic := false
 	var block *big.Int
 	for i, result := range discovered {
 		if result.Err != nil {
@@ -63,10 +63,14 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 		return batch, candidateFailures(failures)
 	}
 	forwarded := p.Sender != (common.Address{}) && p.Sender != p.Caller
-	if supportsBatch && len(strategies) > 1 && !forwarded {
-		delegated, err = recipes.SupportsDelegatedBatch(ctx, reader, p.Caller, block)
-		if err != nil {
-			return batch, err
+	if supportsBatch && len(strategies) > 1 {
+		// AccessManager's own multicall needs no delegated account.
+		atomic = forwarded
+		if !forwarded {
+			atomic, err = recipes.SupportsDelegatedBatch(ctx, reader, p.Caller, block)
+			if err != nil {
+				return batch, err
+			}
 		}
 	}
 	header, err := p.Chain.HeaderByNumber(ctx, block)
@@ -154,7 +158,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 			repeated, batchErr := recipes.BatchExecution(ctx, reader, plan.Recipe, plan.Calldata, gasLimit)
 			err = batchErr
 			if onlyNotReady(err) {
-				if !delegated {
+				if !atomic {
 					continue
 				}
 				// Earlier members may fund an otherwise idle recipe.
@@ -186,7 +190,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 				}
 			}
 		}
-		if !delegated {
+		if !atomic {
 			if !forwarded {
 				batch.To = snap.Executor
 			}

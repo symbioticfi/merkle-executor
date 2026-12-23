@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/go-errors/errors"
+	"github.com/symbioticfi/merkle-executor/sdk/bindings/accessmanager"
 	"github.com/symbioticfi/merkle-executor/sdk/protocolio"
 	"github.com/symbioticfi/merkle-executor/sdk/provider"
 )
@@ -240,8 +241,7 @@ func ValidatePreparedBatch(ctx context.Context, reader Reader, prepared []Prepar
 
 // ValidatePreparedBatchForSender checks immediate AccessManager authorization,
 // the exact outer call and the executor's results under the signing EOA at the
-// same fresh block. Forwarded plans contain one executor (which may batch
-// several executions); independent executors are admitted on subsequent ticks.
+// same fresh block. Several executors share one atomic manager multicall.
 func ValidatePreparedBatchForSender(ctx context.Context, reader Reader, prepared []PreparedRecipe, calls []ExecutorCall, leaves [][]common.Hash, witnesses []map[uint]string, caller, sender common.Address, maxGas ...uint64) error {
 	return validatePreparedBatch(ctx, reader, prepared, calls, leaves, witnesses, caller, sender, nil, true, maxGas)
 }
@@ -349,8 +349,12 @@ func validatePreparedBatch(ctx context.Context, reader Reader, prepared []Prepar
 		}
 	}
 	forwarded := sender != (common.Address{}) && sender != caller
-	if forwarded && len(calls) != 1 {
-		return errors.New("AccessManager execution requires one executor")
+	grantStart := len(requests)
+	if forwarded && len(calls) > 1 {
+		manager := accessmanager.NewAccessManager()
+		for _, call := range calls {
+			requests = append(requests, protocolio.ContractRead(caller, manager.PackCanCall(sender, call.Executor, [4]byte(executorABI.GetABI().Methods["execute"].ID)), current.Number, true))
+		}
 	}
 	direct := simulate == nil && !forwarded && len(calls) == 1 && !isMulticall(calls[0].Data)
 	simulationIndex := len(requests)
@@ -373,6 +377,17 @@ func validatePreparedBatch(ctx context.Context, reader Reader, prepared []Prepar
 	for i, leaf := range roles {
 		if err = verifyRoleResults([]common.Hash{leaf}, func(int) protocolio.ReadResult { return reads.At(roleStart + i) }); err != nil {
 			return &MemberError{Index: roleOwners[i], Err: err}
+		}
+	}
+	if forwarded && len(calls) > 1 {
+		for i := range calls {
+			grant := reads.At(grantStart + i)
+			if err = grant.Err; err == nil {
+				err = requireImmediateGrant(grant.Data)
+			}
+			if err != nil {
+				return &MemberError{Index: i, Err: err}
+			}
 		}
 	}
 	var inactive []int
@@ -434,7 +449,11 @@ func validatePreparedBatch(ctx context.Context, reader Reader, prepared []Prepar
 			if !ok {
 				return errors.New("executor batch requires code-override support")
 			}
-			results, err = SimulateExecutors(ctx, backend, caller, calls, current.Number, gasLimit)
+			if forwarded {
+				results, err = simulateForwardedExecutors(ctx, backend, sender, caller, calls, current.Number, gasLimit)
+			} else {
+				results, err = SimulateExecutors(ctx, backend, caller, calls, current.Number, gasLimit)
+			}
 			if err != nil {
 				return err
 			}

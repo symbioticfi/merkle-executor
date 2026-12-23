@@ -111,6 +111,11 @@ func SimulateExecutors(ctx context.Context, reader BatchReader, caller common.Ad
 	if _, err = reader.CallContract(ctx, ethereum.CallMsg{From: caller, To: &caller, Data: calldata, Gas: gas}, block); err != nil {
 		return nil, simulationFailure(ctx, err)
 	}
+	return executorResults(ctx, reader, caller, caller, calls, block, gas)
+}
+
+// executorResults probes calls in order and groups the results by executor.
+func executorResults(ctx context.Context, reader BatchReader, sender, caller common.Address, calls []ExecutorCall, block *big.Int, gas uint64) ([][]byte, error) {
 	var flat []ExecutorCall
 	lengths := make([]int, len(calls))
 	for i, call := range calls {
@@ -120,7 +125,7 @@ func SimulateExecutors(ctx context.Context, reader BatchReader, caller common.Ad
 			flat = append(flat, ExecutorCall{Executor: call.Executor, Data: data})
 		}
 	}
-	results, err := simulateCallerCalls(ctx, reader, caller, caller, flat, block, gas, nil)
+	results, err := simulateCallerCalls(ctx, reader, sender, caller, flat, block, gas, nil)
 	if err != nil {
 		return nil, err
 	}

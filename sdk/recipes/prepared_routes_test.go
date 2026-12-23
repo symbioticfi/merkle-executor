@@ -61,6 +61,16 @@ func (f *preparedRouteFixture) CallContract(_ context.Context, call ethereum.Cal
 	return nil, nil
 }
 
+func (f *preparedRouteFixture) BatchRead(ctx context.Context, requests []protocolio.ReadRequest) ([]protocolio.ReadResult, error) {
+	results, err := f.preparedReader.BatchRead(ctx, requests)
+	for i, request := range requests {
+		if bytes.HasPrefix(request.Call.Data, accessmanager.NewAccessManager().GetABI().Methods["canCall"].ID) {
+			results[i].Data, results[i].Err = f.CallContract(ctx, request.Call, request.Block)
+		}
+	}
+	return results, err
+}
+
 func (f *preparedRouteFixture) CallContractWithCode(_ context.Context, call ethereum.CallMsg, block *big.Int, code []byte) ([]byte, error) {
 	if block.Uint64() != 11 || !bytes.Equal(code, batchRuntime) {
 		f.t.Fatal("incorrect probe identity or block")
@@ -94,7 +104,10 @@ func TestPreparedSimulationUsesAuthorizedEnvelopeForEachRoute(t *testing.T) {
 		{"forwarded execution", 1, false, true, "", false},
 		{"forwarded multicall", 1, true, true, "", false},
 		{"forwarded authorization denied", 1, false, true, "delayed grant", true},
-		{"forwarded multiple executors", 2, false, true, "", true},
+		{"forwarded multiple executors", 2, false, true, "", false},
+		{"forwarded multicall and executor", 2, true, true, "", false},
+		{"forwarded multiple denied", 2, false, true, "delayed grant", true},
+		{"forwarded multiple envelope revert", 2, false, true, "envelope reverted", true},
 		{"delegated batched first member", 2, true, false, "", false},
 		{"delegated invalid result", 2, false, false, "invalid inner result", true},
 		{"delegated lost probe", 2, false, false, "probe reverted", true},
