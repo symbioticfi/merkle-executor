@@ -91,7 +91,7 @@ func TestPlanMemberRejectsDifferentDiscoveryAndSendExecutors(t *testing.T) {
 }
 
 func TestExecutionTransactionRejectsUnroutablePlans(t *testing.T) {
-	for _, mode := range []string{"empty", "zero caller", "empty name", "duplicate name", "zero executor", "mixed caller", "malformed calldata", "forwarded group", "forwarded wrong target", "unknown destination"} {
+	for _, mode := range []string{"empty", "zero caller", "empty name", "duplicate name", "zero executor", "mixed caller", "malformed calldata", "forwarded wrong target", "unknown destination"} {
 		t.Run(mode, func(t *testing.T) {
 			_, _, _, batch := scaleFixture(t, 2)
 			switch mode {
@@ -109,10 +109,7 @@ func TestExecutionTransactionRejectsUnroutablePlans(t *testing.T) {
 				batch.Members[1].Plan.Snapshot.Caller = common.Address{77}
 			case "malformed calldata":
 				batch.Members[1].Plan.Calldata = []byte{1}
-			case "forwarded group":
-				batch.Sender = common.Address{99}
 			case "forwarded wrong target":
-				batch.Members = batch.Members[:1]
 				batch.Sender = common.Address{99}
 				batch.To = batch.Members[0].Plan.Snapshot.Executor
 			case "unknown destination":

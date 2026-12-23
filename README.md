@@ -72,8 +72,8 @@ reads; numerical dependencies use caller-correct RPC-only lenses. Stateful recip
 effects always execute in order.
 
 The planner packs same-executor multicalls and, when the caller already supports
-it, delegated cross-executor atomic batches. AccessManager forwarding admits one
-executor per transaction, preserving same-executor multicalls. It verifies numerical witnesses,
+it, delegated cross-executor atomic batches. AccessManager callers batch ready
+executors through the manager's own multicall. It verifies numerical witnesses,
 permissions and the exact final unchanged-code transaction. Oversized execution
 lists are packed into a verified prefix; remaining work stays eligible for later
 cycles. Native repetition uses bounded growth probes rather than scanning every

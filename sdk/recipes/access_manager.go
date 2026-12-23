@@ -40,16 +40,23 @@ func RouteExecution(ctx context.Context, reader Reader, snapshot Snapshot, sende
 	if err != nil {
 		return ExecutorCall{}, errors.Errorf("read AccessManager caller permission: %w", err)
 	}
-	permission, err := manager.UnpackCanCall(raw)
-	if err != nil {
-		return ExecutorCall{}, errors.Errorf("decode AccessManager caller permission: %w", err)
-	}
-	if !permission.Immediate || permission.Delay != 0 {
-		return ExecutorCall{}, errors.New("AccessManager caller lacks an immediate executor grant")
+	if err = requireImmediateGrant(raw); err != nil {
+		return ExecutorCall{}, err
 	}
 	call.Executor = snapshot.Caller
 	call.Data, err = AccessManagerCalldata(snapshot.Executor, data)
 	return call, err
+}
+
+func requireImmediateGrant(raw []byte) error {
+	permission, err := accessmanager.NewAccessManager().UnpackCanCall(raw)
+	if err != nil {
+		return errors.Errorf("decode AccessManager caller permission: %w", err)
+	}
+	if !permission.Immediate || permission.Delay != 0 {
+		return errors.New("AccessManager caller lacks an immediate executor grant")
+	}
+	return nil
 }
 
 // AccessManagerCalldata preserves atomic same-executor batches using the
@@ -60,13 +67,28 @@ func AccessManagerCalldata(executor common.Address, data []byte) ([]byte, error)
 	if !isMulticall(data) {
 		return manager.PackExecute(executor, data), nil
 	}
-	entries, err := Executions(data)
-	if err != nil {
-		return nil, err
+	return AccessManagerMulticall([]ExecutorCall{{executor, data}})
+}
+
+// AccessManagerMulticall forwards every execution in order through one atomic
+// manager multicall. The manager checks each executor's grant for the signer.
+func AccessManagerMulticall(calls []ExecutorCall) ([]byte, error) {
+	if len(calls) == 0 {
+		return nil, errors.New("AccessManager batch requires at least one executor")
 	}
-	forwarded := make([][]byte, len(entries))
-	for i, entry := range entries {
-		forwarded[i] = manager.PackExecute(executor, entry)
+	manager := accessmanager.NewAccessManager()
+	var forwarded [][]byte
+	for _, call := range calls {
+		if call.Executor == (common.Address{}) {
+			return nil, errors.New("AccessManager batch executor is zero")
+		}
+		entries, err := Executions(call.Data)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			forwarded = append(forwarded, manager.PackExecute(call.Executor, entry))
+		}
 	}
 	return manager.PackMulticall(forwarded), nil
 }
@@ -192,4 +214,20 @@ func simulateForwarded(ctx context.Context, reader Reader, snapshot Snapshot, da
 		return nil, errors.New("batch gas budget overflows probe allowance")
 	}
 	return simulateCallerCalls(ctx, reader, snapshot.Sender, snapshot.Caller, calls, new(big.Int).SetUint64(snapshot.BlockNumber), gas+batchProbeOverhead, nil)
+}
+
+// simulateForwardedExecutors executes the exact manager multicall from the
+// signer, then collects each executor's results after its predecessors.
+func simulateForwardedExecutors(ctx context.Context, reader BatchReader, sender, caller common.Address, calls []ExecutorCall, block *big.Int, gas uint64) ([][]byte, error) {
+	data, err := AccessManagerMulticall(calls)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = reader.CallContract(ctx, ethereum.CallMsg{From: sender, To: &caller, Data: data, Gas: gas}, block); err != nil {
+		return nil, simulationFailure(ctx, err)
+	}
+	if gas > ^uint64(0)-batchProbeOverhead {
+		return nil, errors.New("batch gas budget overflows probe allowance")
+	}
+	return executorResults(ctx, reader, sender, caller, calls, block, gas+batchProbeOverhead)
 }

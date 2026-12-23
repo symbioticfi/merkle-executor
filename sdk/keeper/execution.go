@@ -46,10 +46,14 @@ func (b ExecutionPlan) Transaction() (common.Address, []byte, error) {
 		calls[i] = recipes.ExecutorCall{Executor: member.Plan.Snapshot.Executor, Data: member.Plan.Calldata}
 	}
 	if b.Sender != (common.Address{}) && b.Sender != caller {
-		if len(calls) != 1 || b.To != caller {
-			return b.To, nil, errors.New("AccessManager execution requires one executor and its caller target")
+		if b.To != caller {
+			return b.To, nil, errors.New("AccessManager execution requires its caller target")
 		}
-		data, err := recipes.AccessManagerCalldata(calls[0].Executor, calls[0].Data)
+		if len(calls) == 1 {
+			data, err := recipes.AccessManagerCalldata(calls[0].Executor, calls[0].Data)
+			return b.To, data, err
+		}
+		data, err := recipes.AccessManagerMulticall(calls)
 		return b.To, data, err
 	}
 	if len(calls) == 1 && b.To == calls[0].Executor {

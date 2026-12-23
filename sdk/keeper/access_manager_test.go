@@ -99,6 +99,14 @@ func TestForwardingTransactionPreservesRecipe(t *testing.T) {
 	if err != nil || to != caller || !bytes.Equal(encoded, accessmanager.NewAccessManager().PackExecute(executor, data)) {
 		t.Fatalf("wrong forwarding transaction: %v", err)
 	}
+	second := plan.Members[0]
+	second.Name, second.Plan.Snapshot.Executor = "allocate", common.Address{4}
+	plan.Members = append(plan.Members, second)
+	manager := accessmanager.NewAccessManager()
+	to, encoded, err = plan.Transaction()
+	if err != nil || to != caller || !bytes.Equal(encoded, manager.PackMulticall([][]byte{manager.PackExecute(executor, data), manager.PackExecute(common.Address{4}, data)})) {
+		t.Fatalf("wrong forwarding batch: %v", err)
+	}
 	plan.To = executor
 	if _, _, err = plan.Transaction(); err == nil || !strings.Contains(err.Error(), "AccessManager") {
 		t.Fatal("accepted wrong forwarding target")
