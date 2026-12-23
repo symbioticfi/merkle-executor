@@ -43,6 +43,33 @@ func TestPendingFeesWaitForNewBlockAndPaceRebroadcasts(t *testing.T) {
 	})
 }
 
+func TestSenderFeePolicyStartsLowAndReplacementsRaiseIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newPracticalChain()
+		m, _ := metricManager(t, chain, 0)
+		sender := m.Sender("merkle")
+		sender.FeeHistoryPolicy = FeeHistoryPolicy{BlockCount: 20, RewardPercentile: 25, MaxPriorityFeeWei: 7}
+		tickets, err := sender.SubmitGroup(t.Context(), []ExecutionRequest{{To: common.Address{1}, Data: []byte{2}}})
+		if err != nil || len(tickets) != 1 {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if tip := chain.attempts()[0].GasTipCap(); tip.Cmp(big.NewInt(7)) != 0 {
+			t.Fatalf("sender ignored its fee policy: tip %s", tip)
+		}
+		chain.mu.Lock()
+		chain.advanceLocked("missed block")
+		chain.mu.Unlock()
+		time.Sleep(31 * time.Second)
+		attempts := chain.attempts()
+		last := attempts[len(attempts)-1]
+		if last.GasTipCap().Cmp(big.NewInt(8)) != 0 {
+			t.Fatalf("replacement tip %s", last.GasTipCap())
+		}
+		chain.mine(last, types.ReceiptStatusSuccessful, 0)
+	})
+}
+
 func TestAmbiguousBroadcastRetriesSoonWithoutNewSignature(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		chain := newPracticalChain()

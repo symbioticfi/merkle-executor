@@ -14,7 +14,7 @@ func (m *Manager) feeHistory(ctx context.Context, head *types.Header, policy Fee
 	blocks, percentile := uint64(1), 50.0
 	if policy.BlockCount != 0 {
 		blocks, percentile = policy.BlockCount, policy.RewardPercentile
-		if !(0 <= percentile && percentile <= 100) || policy.MaxPriorityFeeWei == 0 {
+		if !(0 <= percentile && percentile <= 100) || policy.MaxPriorityFeeWei == 0 || policy.MinPriorityFeeWei > policy.MaxPriorityFeeWei {
 			return nil, nil, errors.New("invalid transaction fee history policy")
 		}
 	}
@@ -46,6 +46,9 @@ func (m *Manager) feeHistory(ctx context.Context, head *types.Header, policy Fee
 	}
 	if maxTip := new(big.Int).SetUint64(policy.MaxPriorityFeeWei); policy.BlockCount != 0 && tip.Cmp(maxTip) > 0 {
 		tip = maxTip
+	}
+	if minTip := new(big.Int).SetUint64(policy.MinPriorityFeeWei); policy.BlockCount != 0 && tip.Cmp(minTip) < 0 {
+		tip = minTip
 	}
 	return tip, base, nil
 }

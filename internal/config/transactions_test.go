@@ -57,6 +57,36 @@ func TestTransactionBudgetDecoderPreservesStrictFields(t *testing.T) {
 	}
 }
 
+func TestFeeTargetNeedsBoundedWait(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		wei    int64
+	}{
+		{"maxFeeGwei: 1", 0},
+		{"targetBaseFeeGwei: 0.1, maxFeeWait: 12h", 100_000_000},
+		{"targetBaseFeeGwei: 0.1", -1},
+		{"maxFeeWait: 12h", -1},
+		{"targetBaseFeeGwei: 0.1, maxFeeWait: 12", -1},
+		{"targetBaseFeeGwei: 0.1, maxFeeWait: -1h", -1},
+		{"targetBaseFeeGwei: -0.1, maxFeeWait: 12h", -1},
+		{"targetBaseFeeGwei: .nan, maxFeeWait: 12h", -1},
+		{"targetBaseFeeGwei: 0.0000000001, maxFeeWait: 12h", -1},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, validConfig+"txManager: {"+tc.fields+"}\n"))
+			if (err != nil) != (tc.wei < 0) {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if err != nil {
+				return
+			}
+			if wei, err := cfg.TxManager.TargetBaseFeeWei(); err != nil || wei.Int64() != tc.wei {
+				t.Fatalf("target %s wei, want %d: %v", wei, tc.wei, err)
+			}
+		})
+	}
+}
+
 func TestFeeCapMustFitSenderWeiRange(t *testing.T) {
 	for _, tc := range []struct {
 		gwei  string

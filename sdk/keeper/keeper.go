@@ -42,6 +42,10 @@ type Keeper struct {
 	OperationTimeout time.Duration
 	Log              logr.Logger
 	Observe          func(strategy, outcome string)
+	// FeeReady optionally holds ready work until fees are acceptable, for at
+	// most MaxFeeWait. Held work counts as idle and is planned again each tick.
+	FeeReady   func(context.Context) (bool, error)
+	MaxFeeWait time.Duration
 
 	mu          sync.Mutex
 	active      *ExecutionPlan
@@ -50,6 +54,8 @@ type Keeper struct {
 	next        map[string]time.Time
 	// reverts counts each strategy's consecutive reverted transactions.
 	reverts map[string]int
+	// heldSince starts the fee wait and resets once no work is ready.
+	heldSince time.Time
 }
 
 // Pending reports process-owned transaction or external settlement work.
@@ -216,6 +222,12 @@ func (k *Keeper) drain(ctx context.Context) error {
 			visited[member.Name] = true
 		}
 		if err != nil {
+			if onlyNotReady(err) {
+				for _, member := range plan.Members {
+					k.observe(member.Name, err)
+				}
+				err = nil
+			}
 			return errors.Join(append(failures, err)...)
 		}
 	}
@@ -230,12 +242,18 @@ func (k *Keeper) prepareAndSubmit(ctx context.Context, candidates []Strategy) (*
 	}
 	plan, err := k.Planner.PrepareExecution(operation, candidates)
 	if err != nil {
+		if onlyNotReady(err) {
+			k.heldSince = time.Time{}
+		}
 		if len(plan.Failures) > 0 {
 			return &plan, err
 		}
 		return nil, err
 	}
 	if err = validateExecutionComposition(plan, candidates); err != nil {
+		return &plan, err
+	}
+	if err = k.holdForFees(operation); err != nil {
 		return &plan, err
 	}
 	if sender, ok := k.Sender.(transaction.ExecutionGroupSender); ok {
@@ -253,6 +271,23 @@ func (k *Keeper) prepareAndSubmit(ctx context.Context, candidates []Strategy) (*
 		k.active = nil
 	}
 	return &plan, err
+}
+
+// An expired wait stays expired until no work is ready, so later envelopes of
+// the same work are not held again.
+func (k *Keeper) holdForFees(ctx context.Context) error {
+	if k.FeeReady == nil || !k.heldSince.IsZero() && time.Since(k.heldSince) >= k.MaxFeeWait {
+		return nil
+	}
+	ready, err := k.FeeReady(ctx)
+	if err != nil || ready {
+		return err
+	}
+	if k.heldSince.IsZero() {
+		k.heldSince = time.Now()
+		k.Log.Info("holding ready work for lower fees", "maxWait", k.MaxFeeWait.String())
+	}
+	return errors.Errorf("%w: waiting for lower fees", provider.ErrNotReady)
 }
 
 func (k *Keeper) complete(result *transaction.ExecutionResult) error {
