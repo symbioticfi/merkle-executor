@@ -19,6 +19,13 @@ chain:
 #   maxFeeWait: 3h
 observability:
   addr: 127.0.0.1:9090
+# Optional: find automations on the chain. Requires signer.address, and pays the gas
+# of every one that a strategy approved in the registry lets in.
+# discovery:
+#   factory: '0x...'  # makes the automations
+#   adapters: '0x...' # makes the strategies
+#   registry: '0x...' # approves the strategies
+#   interval: 1m
 strategies:
   - '0x0000000000000000000000000000000000000002'
 # Optional cooldown after settlement in send mode. Other executors keep the one-minute default.

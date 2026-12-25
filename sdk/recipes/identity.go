@@ -11,6 +11,7 @@ import (
 )
 
 // ExecutorIdentity contains the account and authorized caller observed together.
+// A zero caller means that nobody may start it: it is switched off.
 type ExecutorIdentity struct {
 	Account common.Address
 	Caller  common.Address
@@ -64,7 +65,7 @@ func DiscoverExecutors(ctx context.Context, reader Reader, executors []common.Ad
 			return nil, errors.New("read executor caller failed")
 		}
 		caller, err := binding.UnpackCaller(callerResult.Data)
-		if err != nil || caller == (common.Address{}) {
+		if err != nil {
 			return nil, errors.New("invalid executor caller")
 		}
 		identities[target] = ExecutorIdentity{Account: account, Caller: caller}

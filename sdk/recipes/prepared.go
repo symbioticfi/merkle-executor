@@ -110,6 +110,9 @@ func DiscoverCandidates(ctx context.Context, reader Reader, executors, accounts 
 	var eventMembers []map[common.Address]*DiscoveryResult
 	for i, snapshot := range snapshots {
 		snapshot, err = decodeBatchSnapshot(snapshot, header, reads, indices[i])
+		if err == nil && snapshot.Caller == (common.Address{}) {
+			err = errors.Errorf("%w: the executor is switched off", provider.ErrNotReady)
+		}
 		if err == nil && snapshot.Caller != caller {
 			err = errors.New("batch executor caller mismatch")
 		}

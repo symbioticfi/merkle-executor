@@ -27,6 +27,7 @@ type Config struct {
 	TxManager         TxManager                `yaml:"txManager"`
 	Observability     Observability            `yaml:"observability"`
 	Strategies        []string                 `yaml:"strategies"`
+	Discovery         Discovery                `yaml:"discovery"`
 	StrategyIntervals map[string]time.Duration `yaml:"strategyIntervals,omitempty"`
 	StrategyMinimums  map[string]uint64        `yaml:"strategyMinimums,omitempty"`
 }
@@ -45,6 +46,16 @@ type Chain struct {
 	BundleRelayURLs     []string `yaml:"bundleRelayUrls"`
 	BundleAuthKeyEnv    string   `yaml:"bundleAuthKeyEnv"`
 }
+
+// Discovery finds automations on the chain, beside those in Strategies. It is off
+// without a Factory.
+type Discovery struct {
+	Factory  string `yaml:"factory"`  // of the automations
+	Adapters string `yaml:"adapters"` // factory of the strategies
+	Registry string `yaml:"registry"` // of the strategies that the protocol approved
+	// Interval also applies to who starts the listed ones.
+	Interval time.Duration `yaml:"interval"`
+}
 type Signer struct {
 	Address string `yaml:"address"`
 	KeyEnv  string `yaml:"keyEnv"`
@@ -56,10 +67,12 @@ type Observability struct {
 
 const (
 	DefaultKeyEnv                         = "MERKLE_EXECUTOR_PRIVATE_KEY"
+	DefaultRecipeCacheEntries             = 1024
 	DefaultRecipeCacheBytes        int64  = 16 << 20
 	DefaultPollInterval                   = 15 * time.Second
 	DefaultOperationTimeout               = 30 * time.Second
 	DefaultStrategyInterval               = time.Minute
+	DefaultDiscoveryInterval              = time.Minute
 	DefaultConfirmations           uint64 = 2
 	DefaultTransactionPollInterval        = 2 * time.Second
 	StandardMulticall3                    = protocolio.StandardMulticall3
@@ -107,6 +120,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.TxManager.MaxGas == 0 {
 		cfg.TxManager.MaxGas = transaction.DefaultMaxGas
+	}
+	if cfg.Discovery.Interval == 0 {
+		cfg.Discovery.Interval = DefaultDiscoveryInterval
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -162,8 +178,11 @@ func (c *Config) Validate() error {
 			return errors.New("signer.address must be a nonzero address when used as an assertion")
 		}
 	}
-	if len(c.Strategies) == 0 || len(c.Strategies) > 256 {
-		return errors.New("configure 1..256 strategies")
+	if err := c.Discovery.validate(c.Signer.Address != ""); err != nil {
+		return err
+	}
+	if len(c.Strategies) == 0 && c.Discovery.Factory == "" || len(c.Strategies) > 256 {
+		return errors.New("configure 1..256 strategies, or discovery")
 	}
 	if c.Mode == "send" {
 		if c.Signer.KeyEnv == "" {
@@ -191,6 +210,24 @@ func (c *Config) Validate() error {
 	}
 	c.StrategyMinimums, err = strategyOverrides("strategyMinimums", c.StrategyMinimums, seen)
 	return err
+}
+
+func (d Discovery) validate(sender bool) error {
+	if d == (Discovery{Interval: DefaultDiscoveryInterval}) || d == (Discovery{}) {
+		return nil
+	}
+	for _, field := range []struct{ name, value string }{{"factory", d.Factory}, {"adapters", d.Adapters}, {"registry", d.Registry}} {
+		if _, err := parse.Address(field.value); err != nil {
+			return errors.Errorf("discovery.%s must be a nonzero address", field.name)
+		}
+	}
+	if d.Interval < DefaultPollInterval {
+		return errors.Errorf("discovery.interval must be at least %s", DefaultPollInterval)
+	}
+	if !sender {
+		return errors.New("discovery requires signer.address")
+	}
+	return nil
 }
 
 func strategyOverrides[V time.Duration | uint64](field string, values map[string]V, strategies map[string]bool) (map[string]V, error) {

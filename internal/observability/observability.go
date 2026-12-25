@@ -41,8 +41,13 @@ func (m *Metrics) Observe(strategy, outcome string) {
 	m.iterations.WithLabelValues(strategy, outcome).Inc()
 }
 func (m *Metrics) Ready(value bool) { m.ready.Store(value) }
-func (m *Metrics) Server(addr string) *http.Server {
+
+// Server also answers /status when the host has something to say there.
+func (m *Metrics) Server(addr string, status http.Handler) *http.Server {
 	mux := http.NewServeMux()
+	if status != nil {
+		mux.Handle("GET /status", status)
+	}
 	mux.Handle("/metrics", promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {

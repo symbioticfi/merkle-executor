@@ -21,6 +21,23 @@ no environment variables.
 | `abi`, `bindings`, `schemas`, `protocoltypes` | Vendored source provenance and generated contract/wire interfaces |
 | `cmd`, `internal/config`, `internal/observability` | Daemon startup, strict YAML, keys, endpoints, metrics and process lifecycle |
 
+## Finding executors
+
+`recipes.Directory` starts from the strategies, never from an executor: anybody can
+make an executor and name any account or caller in it. It reads the strategies'
+factory and which of them the registry approves, then the executors' factory, and
+follows only those whose account belongs to an approved strategy. Contracts named
+only by an executor are read alone with a gas limit, and one executor's program per
+log request, so that a stranger can't spoil the readings of others. Accounts,
+programs and accepted lists are kept until they change. An executor that needs no
+accepted call is refused, because nobody let it in. A failed read changes nothing:
+the host goes on with its last list and says how old it is.
+
+The host hands the list to `Keeper.SetStrategies` between two ticks. An executor
+that is gone stays until its transaction and settlement have finished. Executors
+with different callers can't share an envelope: the planner prepares each caller's
+group alone and shares the operation's time between the groups.
+
 ## Preparation cycle
 
 `DiscoverBatch` and `ValidatePreparedBatch` are the shared discovery and admission
@@ -175,7 +192,7 @@ an immediate grant, and wraps a single unchanged payload in
 `execute(executor, data)`. Same-executor batches use the manager's atomic `multicall` of forwarded `execute` calls, so the
 existing execute-only grant also authorizes batching.
 The daemon sets `Planner.Sender` from the optional `signer.address` (defaulting
-to the discovered caller) and checks the sending key against it. Forwarded plans
+to the caller of the listed executors) and checks the sending key against it. Forwarded plans
 put every ready executor in one atomic manager `multicall`, so an earlier claim can
 fund a later recipe. A member that would revert is left out by the same prefix search
 as delegated batches. `ValidatePreparedBatchForSender` checks fresh identity and

@@ -26,6 +26,7 @@ type Backend interface {
 type Strategy struct {
 	Config    Config
 	Providers []Provider
+	Caller    common.Address // Zero uses the planner's Caller.
 }
 
 type Plan struct {
@@ -242,6 +243,9 @@ func (p *Planner) buildPlan(ctx context.Context, strategy Strategy, snap recipes
 	return plan, selfContained && len(plan.Results) == 0, nil
 }
 
+// errPermissionSource marks a failure that says nothing about the executor itself.
+var errPermissionSource = errors.New("permission source failed")
+
 func (p *Planner) permissionTree(ctx context.Context, path string, snapshot recipes.Snapshot) (*recipes.Tree, error) {
 	if p.PermissionSource == nil {
 		return recipes.LoadTree(path)
@@ -251,7 +255,7 @@ func (p *Planner) permissionTree(ctx context.Context, path string, snapshot reci
 	}
 	raw, err := p.PermissionSource.PermissionTree(ctx, new(big.Int).Set(p.ChainID), snapshot)
 	if err != nil {
-		return nil, errors.Errorf("permission source failed: %w", err)
+		return nil, errors.Errorf("%w: %w", errPermissionSource, err)
 	}
 	return recipes.DecodeTree(raw)
 }

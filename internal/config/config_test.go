@@ -434,3 +434,37 @@ func TestInfiniFiIndexEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscovery(t *testing.T) {
+	t.Parallel()
+	const discovery = "discovery:\n  factory: '0x000000000000000000000000000000000000000A'\n  adapters: '0x000000000000000000000000000000000000000b'\n  registry: '0x000000000000000000000000000000000000000c'\n"
+	const listed = "strategies:\n  - '0x0000000000000000000000000000000000000002'\n"
+	const signer = "signer:\n  address: '0x0000000000000000000000000000000000000001'\n"
+	for _, tc := range []struct {
+		name, config, err string
+		interval          time.Duration
+	}{
+		{name: "beside listed ones", config: validConfig + discovery, interval: DefaultDiscoveryInterval},
+		{name: "alone", config: strings.Replace(validConfig, listed, "", 1) + discovery + "  interval: 5m\n", interval: 5 * time.Minute},
+		{name: "without it", config: validConfig, interval: DefaultDiscoveryInterval},
+		{name: "nothing to run", config: strings.Replace(validConfig, listed, "", 1), err: "strategies"},
+		{name: "no sender", config: strings.Replace(validConfig, signer, "", 1) + discovery, err: "signer.address"},
+		{name: "a missing registry", config: strings.Replace(validConfig+discovery, "  registry: '0x000000000000000000000000000000000000000c'\n", "", 1), err: "discovery.registry"},
+		{name: "a zero factory", config: strings.Replace(validConfig+discovery, "00000A'", "000000'", 1), err: "discovery.factory"},
+		{name: "a missing factory", config: validConfig + "discovery:\n  interval: 5m\n", err: "discovery.factory"},
+		{name: "too often", config: validConfig + discovery + "  interval: 1s\n", err: "discovery.interval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Load(writeConfig(t, tc.config))
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != nil || c.Discovery.Interval != tc.interval {
+				t.Fatal(c, err)
+			}
+		})
+	}
+}

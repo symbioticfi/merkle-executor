@@ -3,6 +3,7 @@ package keeper
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,8 +33,39 @@ type settlement struct {
 	done      [][]bool
 }
 
+// StrategyError is a failure of one executor. The others go on.
+type StrategyError struct {
+	Name string
+	Err  error
+}
+
+func (e *StrategyError) Error() string { return "executor " + e.Name + ": " + e.Err.Error() }
+func (e *StrategyError) Unwrap() error { return e.Err }
+func (*StrategyError) ownFailure()     {}
+
+// OnlyStrategyFailures reports whether a tick failed for single executors only,
+// so that the service itself still works.
+func OnlyStrategyFailures(err error) bool {
+	if onlyNotReady(err) {
+		return true
+	}
+	// Level by level: errors.As would also find one beside a shared failure.
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, own := err.(interface{ ownFailure() }); own {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			return !slices.ContainsFunc(joined.Unwrap(), func(cause error) bool { return !OnlyStrategyFailures(cause) })
+		}
+		if errors.Unwrap(err) == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // Keeper is driven explicitly by the host. It never writes state or starts workers.
-// Configuration is fixed for its lifetime; use one Keeper per sender.
+// Only SetStrategies changes its configuration; use one Keeper per sender.
 type Keeper struct {
 	Sender           Sender
 	Planner          Planning
@@ -42,6 +74,8 @@ type Keeper struct {
 	OperationTimeout time.Duration
 	Log              logr.Logger
 	Observe          func(strategy, outcome string)
+	// Confirmed is told about each strategy whose transaction went through.
+	Confirmed func(strategy string, hash common.Hash)
 	// FeeReady optionally holds ready work until fees are acceptable, for at
 	// most MaxFeeWait. Held work counts as idle and is planned again each tick.
 	FeeReady   func(context.Context) (bool, error)
@@ -54,6 +88,10 @@ type Keeper struct {
 	next        map[string]time.Time
 	// reverts counts each strategy's consecutive reverted transactions.
 	reverts map[string]int
+	// failures counts each strategy's consecutive own planning failures.
+	failures map[string]int
+	// retired strategies only finish work that they own already.
+	retired map[string]bool
 	// heldSince starts the fee wait and resets once no work is ready.
 	heldSince time.Time
 }
@@ -63,6 +101,52 @@ func (k *Keeper) Pending() bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return k.active != nil || len(k.group) != 0 || len(k.settlements) != 0
+}
+
+// SetStrategies replaces what the keeper runs, between two ticks. One that is left
+// out while its work is on the way stays until that has finished.
+func (k *Keeper) SetStrategies(strategies []Strategy) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	next := slices.Clone(strategies)
+	names := make(map[string]bool, len(next))
+	for _, strategy := range next {
+		names[strategy.Config.Name] = true
+	}
+	k.retired = map[string]bool{}
+	for _, strategy := range k.Strategies {
+		name := strategy.Config.Name
+		if names[name] {
+			continue
+		}
+		if k.owns(name) {
+			next = append(next, strategy)
+			k.retired[name] = true
+			continue
+		}
+		delete(k.next, name)
+		delete(k.reverts, name)
+		delete(k.failures, name)
+	}
+	k.Strategies = next
+}
+
+func (k *Keeper) owns(name string) bool {
+	plans := make([]*ExecutionPlan, 0, len(k.group)+1)
+	if k.active != nil {
+		plans = append(plans, k.active)
+	}
+	for i := range k.group {
+		plans = append(plans, &k.group[i].plan)
+	}
+	for _, plan := range plans {
+		for _, member := range plan.Members {
+			if member.Name == name {
+				return true
+			}
+		}
+	}
+	return k.settlements[name] != nil
 }
 
 func (k *Keeper) Tick(ctx context.Context) error {
@@ -103,7 +187,7 @@ func (k *Keeper) Tick(ctx context.Context) error {
 			case failure != nil:
 				k.observe(name, failure)
 				if !errors.Is(err, failure) && !onlyNotReady(failure) {
-					failures = append(failures, failure)
+					failures = append(failures, &StrategyError{Name: name, Err: failure})
 				}
 			case idle:
 				k.observe(name, provider.ErrNotReady)
@@ -122,6 +206,7 @@ func (k *Keeper) Tick(ctx context.Context) error {
 	if k.next == nil {
 		k.next = map[string]time.Time{}
 		k.reverts = map[string]int{}
+		k.failures = map[string]int{}
 		k.settlements = map[string]*settlement{}
 	}
 	return k.drain(ctx)
@@ -133,6 +218,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 	var failures []error
 	visited := map[string]bool{}
 	advanced := map[*settlement]bool{}
+	healthy := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
@@ -177,7 +263,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 					k.next[strategy.Config.Name] = time.Now().Add(strategy.Config.Interval)
 					k.observe(strategy.Config.Name, nil)
 				} else if !onlyNotReady(err) {
-					failures = append(failures, err)
+					failures = append(failures, &StrategyError{Name: strategy.Config.Name, Err: err})
 					k.observe(strategy.Config.Name, err)
 				}
 			}
@@ -191,7 +277,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 		}
 		var candidates []Strategy
 		for _, strategy := range k.Strategies {
-			if !visited[strategy.Config.Name] && !reserved[common.HexToAddress(strategy.Config.Account)] && !time.Now().Before(k.next[strategy.Config.Name]) {
+			if !visited[strategy.Config.Name] && !k.retired[strategy.Config.Name] && !reserved[common.HexToAddress(strategy.Config.Account)] && !time.Now().Before(k.next[strategy.Config.Name]) {
 				candidates = append(candidates, strategy)
 			}
 		}
@@ -202,6 +288,7 @@ func (k *Keeper) drain(ctx context.Context) error {
 		if plan == nil {
 			if onlyNotReady(err) {
 				for _, strategy := range candidates {
+					delete(k.failures, strategy.Config.Name)
 					k.observe(strategy.Config.Name, err)
 				}
 			} else {
@@ -209,17 +296,26 @@ func (k *Keeper) drain(ctx context.Context) error {
 			}
 			return errors.Join(failures...)
 		}
+		healthy = healthy || len(plan.Failures) < len(candidates)
 		for _, strategy := range candidates {
-			if failure := plan.Failures[strategy.Config.Name]; failure != nil {
+			failure := plan.Failures[strategy.Config.Name]
+			if failure == nil && len(plan.Members) == 0 || onlyNotReady(failure) {
+				delete(k.failures, strategy.Config.Name)
+			}
+			if failure != nil {
+				if healthy {
+					k.countFailure(strategy, failure)
+				}
 				visited[strategy.Config.Name] = true
 				k.observe(strategy.Config.Name, failure)
-				if !errors.Is(err, failure) {
-					failures = append(failures, failure)
+				if !errors.Is(err, failure) && !onlyNotReady(failure) {
+					failures = append(failures, &StrategyError{Name: strategy.Config.Name, Err: failure})
 				}
 			}
 		}
 		for _, member := range plan.Members {
 			visited[member.Name] = true
+			delete(k.failures, member.Name)
 		}
 		if err != nil {
 			if onlyNotReady(err) {
@@ -316,6 +412,9 @@ func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.Execution
 			continue
 		}
 		delete(k.reverts, member.Name)
+		if k.Confirmed != nil {
+			k.Confirmed(member.Name, result.Hash)
+		}
 		work := &settlement{plan: member.Plan, done: make([][]bool, len(member.Plan.Outputs))}
 		for i, group := range member.Plan.Outputs {
 			for _, out := range group {
@@ -333,7 +432,11 @@ func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.Execution
 		k.settlements[member.Name] = work
 	}
 	if result.Reverted {
-		return true, errors.New("executor transaction reverted; selected executors retry after a backoff")
+		var failures []error
+		for _, member := range plan.Members {
+			failures = append(failures, &StrategyError{Name: member.Name, Err: errors.New("executor transaction reverted; it is retried after a backoff")})
+		}
+		return true, errors.Join(failures...)
 	}
 	return true, nil
 }
@@ -345,6 +448,22 @@ const (
 	minRevertBackoff = time.Minute
 	maxRevertBackoff = time.Hour
 )
+
+// One that can't be prepared usually needs somebody to change something. After a
+// few tries it waits, so that it doesn't take the time of the others. Only counted
+// while another one works: when all of them fail, it is the network.
+const patience = 5
+
+func (k *Keeper) countFailure(strategy Strategy, failure error) {
+	if onlyNotReady(failure) || errors.Is(failure, errPermissionSource) || errors.Is(failure, context.DeadlineExceeded) {
+		return
+	}
+	name := strategy.Config.Name
+	k.failures[name]++
+	if late := k.failures[name] - patience; late >= 0 {
+		k.next[name] = time.Now().Add(max(strategy.Config.Interval, revertBackoff(0, late+1)))
+	}
+}
 
 func revertBackoff(interval time.Duration, reverts int) time.Duration {
 	delay := max(interval, minRevertBackoff)
