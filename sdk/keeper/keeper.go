@@ -74,6 +74,8 @@ type Keeper struct {
 	OperationTimeout time.Duration
 	Log              logr.Logger
 	Observe          func(strategy, outcome string)
+	// Confirmed is told about each strategy whose transaction went through.
+	Confirmed func(strategy string, hash common.Hash)
 	// FeeReady optionally holds ready work until fees are acceptable, for at
 	// most MaxFeeWait. Held work counts as idle and is planned again each tick.
 	FeeReady   func(context.Context) (bool, error)
@@ -410,6 +412,9 @@ func (k *Keeper) completePlan(plan *ExecutionPlan, result *transaction.Execution
 			continue
 		}
 		delete(k.reverts, member.Name)
+		if k.Confirmed != nil {
+			k.Confirmed(member.Name, result.Hash)
+		}
 		work := &settlement{plan: member.Plan, done: make([][]bool, len(member.Plan.Outputs))}
 		for i, group := range member.Plan.Outputs {
 			for _, out := range group {

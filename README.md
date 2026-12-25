@@ -76,7 +76,14 @@ every 30 seconds until it is included.
 When configured, `/healthz`, `/readyz` and `/metrics` expose process health and
 keeper outcomes. Readiness reflects the latest iteration; an executor that fails
 on its own doesn't change it. After five failures in a row, while others work, it
-is tried again after one minute, then two, up to an hour. `version` prints build
+is tried again after one minute, then two, up to an hour.
+
+In send mode `/status` lists the automations that this service runs, and those that
+were let in but lack something: `approval` (a call isn't accepted any more) or
+`admission` (the AccessManager doesn't admit the signer). `failing` means that at
+least the last five tries failed. `sent` is the last transaction that went through
+since the process started. It answers with public facts only, without credentials;
+keep the port inside the cluster all the same. `version` prints build
 metadata. There are no offline checkpoint commands.
 
 RPC failures include the method and, for contract calls, target, four-byte

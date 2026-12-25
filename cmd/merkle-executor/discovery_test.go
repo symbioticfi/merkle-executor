@@ -319,7 +319,7 @@ func TestReadinessIsNotOneAutomationsBusiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			answer := httptest.NewRecorder()
-			metrics.Server("").Handler.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			metrics.Server("", nil).Handler.ServeHTTP(answer, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 			if (answer.Code == http.StatusOK) != tc.ready {
 				t.Fatalf("/readyz answers %d", answer.Code)
 			}

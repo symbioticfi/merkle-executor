@@ -328,6 +328,34 @@ func TestKeeperConstructionLeavesTransactionStartupToHost(t *testing.T) {
 	}
 }
 
+func requireSentStatus(t *testing.T, ctx context.Context, client *http.Client, url string) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var body struct {
+		Automations []struct {
+			State string
+			Sent  *struct{ Hash common.Hash }
+		}
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	for _, one := range body.Automations {
+		if one.State == "runs" && one.Sent != nil && one.Sent.Hash != (common.Hash{}) {
+			return
+		}
+	}
+	t.Fatalf("status doesn't say what was sent: %+v", body)
+}
+
 // Stop the continuous daemon only after its public metrics report the expected work.
 func runService(t *testing.T, ctx context.Context, path, outcome string, count int) {
 	t.Helper()
@@ -395,6 +423,9 @@ func runService(t *testing.T, ctx context.Context, path, outcome string, count i
 				total += value
 			}
 			if total >= float64(count) {
+				if cfg.Mode == "send" && outcome == "ok" {
+					requireSentStatus(t, run, client, "http://"+cfg.Observability.Addr+"/status")
+				}
 				stop()
 				<-done
 				if runErr != nil {

@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -160,7 +159,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	found := &automations{
 		discover: func(ctx context.Context) ([]recipes.Found, error) { return directory.Discover(ctx, client) },
 		strategy: func(one recipes.Found) (s keeper.Strategy, err error) {
-			name := strings.ToLower(one.Target.Hex())
+			name := nameOf(one.Target)
 			interval := cmp.Or(cfg.StrategyIntervals[name], config.DefaultStrategyInterval)
 			s.Config = keeper.Config{Name: name, Executor: name, Account: one.Account.Hex(), Interval: interval, MinimumMove: cfg.StrategyMinimums[name]}
 			s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base, infiniFi)
@@ -224,11 +223,21 @@ func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) e
 	}
 	defer stopSender()
 	k.Observe = metrics.Observe
+	// Without sending, nothing may say that it runs.
+	var statusHandler http.Handler
+	if cfg.Mode == "send" {
+		s := newStatus(cfg.Chain.ChainID, env.planner.Sender, env.found.listed)
+		s.found(env.found.last, env.found.readAt)
+		env.found.told = s.found
+		k.Observe = func(strategy, outcome string) { metrics.Observe(strategy, outcome); s.observe(strategy, outcome) }
+		k.Confirmed = s.confirmed
+		statusHandler = s
+	}
 	metrics.Ready(true)
 	defer metrics.Ready(false)
 	serverErrors := make(chan error, 1)
 	if cfg.Observability.Addr != "" {
-		server := metrics.Server(cfg.Observability.Addr)
+		server := metrics.Server(cfg.Observability.Addr, statusHandler)
 		listener, err := net.Listen("tcp", cfg.Observability.Addr)
 		if err != nil {
 			return errors.New("observability listener failed")

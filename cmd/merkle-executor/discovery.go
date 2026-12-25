@@ -43,8 +43,9 @@ type automations struct {
 	listed   map[common.Address]bool
 	interval time.Duration
 	log      logr.Logger
+	told     func([]recipes.Found, time.Time) // Optional: takes each list that was read.
 
-	found   map[common.Address]recipes.Found
+	last    []recipes.Found
 	running map[common.Address]keeper.Strategy
 	readAt  time.Time
 	triedAt time.Time
@@ -61,11 +62,9 @@ func (a *automations) read(ctx context.Context) ([]keeper.Strategy, error) {
 	if err != nil {
 		return nil, err
 	}
-	found := make(map[common.Address]recipes.Found, len(list))
 	running := map[common.Address]keeper.Strategy{}
 	var strategies []keeper.Strategy
 	for _, one := range list {
-		found[one.Target] = one
 		if one.State != recipes.Runs && (one.State == recipes.Off || !a.listed[one.Target]) {
 			continue
 		}
@@ -79,14 +78,21 @@ func (a *automations) read(ctx context.Context) ([]keeper.Strategy, error) {
 		running[one.Target] = strategy
 		strategies = append(strategies, strategy)
 	}
+	previous := make(map[common.Address]recipes.Found, len(a.last))
+	for _, one := range a.last {
+		previous[one.Target] = one
+	}
 	for _, one := range list {
-		before, known := a.found[one.Target]
+		before, known := previous[one.Target]
 		// Strangers' automations aren't worth a line.
 		if one.Reason != recipes.ReasonStrategy && (!known || before.State != one.State || before.Reason != one.Reason) {
 			a.log.Info("automation "+string(one.State), "executor", one.Target, "account", one.Account, "caller", one.Caller, "missing", one.Reason)
 		}
 	}
-	a.found, a.running, a.readAt = found, running, a.triedAt
+	a.last, a.running, a.readAt = list, running, a.triedAt
+	if a.told != nil {
+		a.told(list, a.readAt)
+	}
 	return strategies, nil
 }
 

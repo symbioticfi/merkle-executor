@@ -230,6 +230,27 @@ func TestOnlyStrategyFailures(t *testing.T) {
 	}
 }
 
+func TestKeeperSaysWhatWentThrough(t *testing.T) {
+	for _, reverted := range []bool{false, true} {
+		k, _, sender := runtimeHarness(t)
+		var confirmed []string
+		k.Confirmed = func(strategy string, hash common.Hash) { confirmed = append(confirmed, strategy+" "+hash.Hex()) }
+		if err := k.Tick(t.Context()); err != nil || len(confirmed) != 0 {
+			t.Fatal("said before it was confirmed", confirmed, err)
+		}
+		sender.result = confirmedResult()
+		sender.result.Reverted = reverted
+		want := []string{"one " + sender.result.Hash.Hex()}
+		if reverted {
+			want = nil
+		}
+		_ = k.Tick(t.Context())
+		if !slices.Equal(confirmed, want) {
+			t.Fatalf("reverted %v: %v", reverted, confirmed)
+		}
+	}
+}
+
 func TestKeeperTakesNewStrategiesAndFinishesOldWork(t *testing.T) {
 	k, p, sender := runtimeHarness(t)
 	addRuntimeStrategy(t, k, p, "two", 0x11, 0x21)

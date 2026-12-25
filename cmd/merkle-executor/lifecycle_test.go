@@ -139,7 +139,7 @@ func TestPendingOwnerSurvivesHostShutdown(t *testing.T) {
 				if err := listener.Close(); err != nil {
 					t.Fatal(err)
 				}
-				serveMetrics(observability.NewMetrics().Server(""), listener, failures)
+				serveMetrics(observability.NewMetrics().Server("", nil), listener, failures)
 			} else {
 				sender.onSubmit = cancel
 				cause = context.Canceled
