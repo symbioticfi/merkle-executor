@@ -144,7 +144,7 @@ func TestPendingOwnerSurvivesHostShutdown(t *testing.T) {
 				sender.onSubmit = cancel
 				cause = context.Canceled
 			}
-			err := pollKeeper(ctx, k, observability.NewMetrics(), failures)
+			err := pollKeeper(ctx, k, nil, observability.NewMetrics(), failures)
 			if err == nil || !strings.Contains(err.Error(), "pending work") || !k.Pending() || sender.requests != 1 {
 				t.Fatalf("requests=%d pending=%t err=%v", sender.requests, k.Pending(), err)
 			}

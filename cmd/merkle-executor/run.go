@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -39,6 +40,7 @@ type environment struct {
 	client     *chain.Client
 	planner    *keeper.Planner
 	strategies []keeper.Strategy
+	found      *automations
 	log        logr.Logger
 	close      func()
 }
@@ -128,15 +130,14 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	for i, sc := range cfg.Strategies {
 		targets[i] = common.HexToAddress(sc)
 	}
-	discovery, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
-	accounts, caller, err := discoverIdentity(discovery, client, targets)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-	sender := caller
-	if cfg.Signer.Address != "" {
-		sender = common.HexToAddress(cfg.Signer.Address)
+	sender := common.HexToAddress(cfg.Signer.Address)
+	if cfg.Signer.Address == "" {
+		discovery, cancel := context.WithTimeout(ctx, config.DefaultOperationTimeout)
+		sender, err = discoverSender(discovery, client, targets)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
 	}
 	var infiniFi *claims.InfiniFiIndex
 	if cfg.Chain.InfiniFiSubgraphURL != "" {
@@ -145,18 +146,37 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 			return nil, err
 		}
 	}
-	strategies := make([]keeper.Strategy, 0, len(cfg.Strategies))
-	for _, sc := range cfg.Strategies {
-		interval := cmp.Or(cfg.StrategyIntervals[sc], config.DefaultStrategyInterval)
-		s := keeper.Strategy{Config: keeper.Config{Name: sc, Executor: sc, Account: accounts[common.HexToAddress(sc)].Hex(), Interval: interval, MinimumMove: cfg.StrategyMinimums[sc]}}
-		s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base, infiniFi)
-		if err != nil {
-			return nil, err
-		}
-		strategies = append(strategies, s)
+	directory := recipes.NewDirectory(recipes.DirectoryConfig{
+		Executors: common.HexToAddress(cfg.Discovery.Factory), Adapters: common.HexToAddress(cfg.Discovery.Adapters), Registry: common.HexToAddress(cfg.Discovery.Registry),
+		Listed: targets, Sender: sender,
+		Trees: func(ctx context.Context, snapshot recipes.Snapshot) (*recipes.Tree, error) {
+			raw, err := source.PermissionTree(ctx, chainID, snapshot)
+			if err != nil {
+				return nil, err
+			}
+			return recipes.DecodeTree(raw)
+		},
+	})
+	found := &automations{
+		discover: func(ctx context.Context) ([]recipes.Found, error) { return directory.Discover(ctx, client) },
+		strategy: func(one recipes.Found) (s keeper.Strategy, err error) {
+			name := strings.ToLower(one.Target.Hex())
+			interval := cmp.Or(cfg.StrategyIntervals[name], config.DefaultStrategyInterval)
+			s.Config = keeper.Config{Name: name, Executor: name, Account: one.Account.Hex(), Interval: interval, MinimumMove: cfg.StrategyMinimums[name]}
+			s.Providers, err = strategyProviders(provider.Deps{Chain: client, HTTP: httpClient}, base, infiniFi)
+			return s, err
+		},
+		listed: map[common.Address]bool{}, interval: cfg.Discovery.Interval, log: log,
 	}
-	planner := &keeper.Planner{PermissionSource: source, Chain: client, ChainID: chainID, Caller: caller, Sender: sender, MaxGas: cfg.TxManager.MaxGas, Confirmations: config.DefaultConfirmations, RecipeCache: recipes.NewRecipeCache(len(cfg.Strategies), config.DefaultRecipeCacheBytes)}
-	return &environment{cfg: cfg, client: client, planner: planner, strategies: strategies, log: log,
+	for _, target := range targets {
+		found.listed[target] = true
+	}
+	strategies, err := found.read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	planner := &keeper.Planner{PermissionSource: source, Chain: client, ChainID: chainID, Caller: sender, Sender: sender, MaxGas: cfg.TxManager.MaxGas, Confirmations: config.DefaultConfirmations, RecipeCache: recipes.NewRecipeCache(config.DefaultRecipeCacheEntries, config.DefaultRecipeCacheBytes)}
+	return &environment{cfg: cfg, client: client, planner: planner, strategies: strategies, found: found, log: log,
 		close: func() { client.Close(); flush() }}, nil
 }
 
@@ -221,7 +241,7 @@ func runBotWithHTTP(ctx context.Context, path string, httpClient *http.Client) e
 		}()
 	}
 	log.Info("merkle executor started", "mode", cfg.Mode, "strategies", len(strategies), "chainId", cfg.Chain.ChainID)
-	return pollKeeper(ctx, k, metrics, serverErrors)
+	return pollKeeper(ctx, k, env.found, metrics, serverErrors)
 }
 
 func serveMetrics(server *http.Server, listener net.Listener, stopped chan<- error) {
@@ -230,15 +250,19 @@ func serveMetrics(server *http.Server, listener net.Listener, stopped chan<- err
 	}
 }
 
-func pollKeeper(ctx context.Context, k *keeper.Keeper, metrics *observability.Metrics, serverErrors <-chan error) (err error) {
+func pollKeeper(ctx context.Context, k *keeper.Keeper, found *automations, metrics *observability.Metrics, serverErrors <-chan error) (err error) {
 	defer func() {
 		if err != nil && k.Pending() {
 			err = errors.Errorf("runtime stopped with pending work; process-local tracking is lost: %w", err)
 		}
 	}()
 	for {
+		if found != nil {
+			found.refresh(ctx, k)
+		}
 		err := k.Tick(ctx)
-		metrics.Ready(err == nil)
+		// One that can't run is its own business: the service still works.
+		metrics.Ready(keeper.OnlyStrategyFailures(err))
 		if err != nil && ctx.Err() == nil {
 			k.Log.Error(err, "runtime iteration failed", "pending", k.Pending())
 		}

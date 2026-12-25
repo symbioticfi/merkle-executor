@@ -119,7 +119,7 @@ func (r discoveryBatch) BatchRead(ctx context.Context, qs []protocolio.ReadReque
 	return results, nil
 }
 func TestStartupAccountsAreAtomicDeduplicatedAndCanonicallyClosed(t *testing.T) {
-	for _, mode := range []string{"valid", "chunked", "zero executor", "null head", "negative head", "overflow head", "member", "malformed", "zero account", "zero caller", "malformed caller", "caller member", "reorg", "wrong closing height", "closing error", "transport", "shape", "canceled"} {
+	for _, mode := range []string{"valid", "chunked", "zero executor", "null head", "negative head", "overflow head", "member", "malformed", "zero account", "malformed caller", "caller member", "reorg", "wrong closing height", "closing error", "transport", "shape", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			r := &discoveryReader{t: t, head: &types.Header{Number: big.NewInt(12)}, mode: mode}
 			targets := []common.Address{common.HexToAddress("0x01"), common.HexToAddress("0x02"), common.HexToAddress("0x01")}
@@ -157,6 +157,14 @@ func TestStartupAccountsAreAtomicDeduplicatedAndCanonicallyClosed(t *testing.T) 
 				t.Fatal("batch failure retried")
 			}
 		})
+	}
+}
+func TestStartupAcceptsAnExecutorThatIsSwitchedOff(t *testing.T) {
+	target := common.HexToAddress("0x01")
+	r := &discoveryReader{t: t, head: &types.Header{Number: big.NewInt(12)}, mode: "zero caller"}
+	got, err := DiscoverExecutors(t.Context(), r, []common.Address{target})
+	if err != nil || got[target].Account == (common.Address{}) || got[target].Caller != (common.Address{}) {
+		t.Fatal(got, err)
 	}
 }
 func TestStartupAccountsSingleReaderKeepsSamePin(t *testing.T) {

@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/symbioticfi/merkle-executor/internal/config"
+	"github.com/symbioticfi/merkle-executor/sdk/bindings/accessmanager"
 	distributor "github.com/symbioticfi/merkle-executor/sdk/bindings/merkldistributor"
 	accountbinding "github.com/symbioticfi/merkle-executor/sdk/bindings/merkleaccount"
 	multicall "github.com/symbioticfi/merkle-executor/sdk/bindings/multicall3"
@@ -86,6 +87,9 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 			a = accountbinding.NewMerkleAccount().GetABI()
 		case dist:
 			a = distributor.NewMerklDistributor().GetABI()
+		case caller:
+			// With another sender, startup asks whether it is let in.
+			a = accessmanager.NewAccessManager().GetABI()
 		default:
 			t.Fatalf("unexpected target %s", to)
 		}
@@ -111,6 +115,10 @@ func TestMerklPlannerNetworkRequestCounts(t *testing.T) {
 			values = []any{true}
 		case "getMerkleRoot":
 			values = []any{root}
+		case "canCall":
+			values = []any{true, uint32(0)}
+		case "getTargetFunctionRole":
+			values = []any{uint64(1)}
 		case "claimRecipient":
 			values = []any{common.Address{}}
 		case "claimed":

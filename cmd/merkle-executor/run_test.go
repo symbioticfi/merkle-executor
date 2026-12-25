@@ -605,8 +605,9 @@ func TestAnvilServicePlanAndSend(t *testing.T) {
 	for _, failure := range []string{"HTTP503", "wrong chain", "root during HTTP"} {
 		curatorUnavailable.Store(failure == "HTTP503")
 		wrongPermissionChain.Store(failure == "wrong chain")
+		k := serviceKeeper(t, ctx, path, nil)
 		changeRootDuringHTTP.Store(failure == "root during HTTP")
-		if err = serviceKeeper(t, ctx, path, nil).Tick(ctx); err == nil {
+		if err = k.Tick(ctx); err == nil {
 			t.Fatalf("send accepted curator failure %s", failure)
 		}
 		if nonce, e := client.NonceAt(ctx, caller, nil); e != nil || nonce != 0 {

@@ -1,9 +1,12 @@
 package keeper
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"math/big"
 	"slices"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
@@ -13,9 +16,70 @@ import (
 	"github.com/symbioticfi/merkle-executor/sdk/recipes"
 )
 
-// PrepareExecution authenticates candidates together and validates one selected
-// envelope. Independent reads batch across executors; EVM effects retain order.
+// PrepareExecution selects one envelope. Executors that name different callers
+// can't share one, so each caller's group is prepared alone, in configured order,
+// until one has work. A slow or broken group leaves the others their time.
 func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (ExecutionPlan, error) {
+	var callers []common.Address
+	groups := map[common.Address][]Strategy{}
+	for _, strategy := range strategies {
+		caller := strategy.Caller
+		if caller == (common.Address{}) {
+			caller = p.Caller
+		}
+		if groups[caller] == nil {
+			callers = append(callers, caller)
+		}
+		groups[caller] = append(groups[caller], strategy)
+	}
+	one := *p
+	if len(callers) < 2 {
+		if len(callers) == 1 {
+			one.Caller = callers[0]
+		}
+		return one.prepareExecution(ctx, strategies)
+	}
+	failures := map[string]error{}
+	for i, caller := range callers {
+		one.Caller = caller
+		group, cancel := shareOf(ctx, len(callers)-i)
+		plan, err := one.prepareExecution(group, groups[caller])
+		late := group.Err() != nil && ctx.Err() == nil
+		cancel()
+		maps.Copy(failures, plan.Failures)
+		if err == nil {
+			plan.Failures = failures
+			return plan, nil
+		}
+		if ctx.Err() != nil {
+			return plan, err
+		}
+		if late {
+			for _, strategy := range groups[caller] {
+				failures[cmp.Or(strategy.Config.Name, strategy.Config.Executor)] = err
+			}
+		} else if len(plan.Failures) == 0 && !onlyNotReady(err) {
+			return plan, err
+		}
+	}
+	if len(failures) == 0 {
+		return ExecutionPlan{}, provider.ErrNotReady
+	}
+	return ExecutionPlan{Failures: failures}, candidateFailures(failures)
+}
+
+func shareOf(ctx context.Context, parts int) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok || parts < 2 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, time.Until(deadline)/time.Duration(parts))
+}
+
+// prepareExecution authenticates candidates of one caller together and validates
+// one selected envelope. Independent reads batch across executors; EVM effects
+// retain order.
+func (p *Planner) prepareExecution(ctx context.Context, strategies []Strategy) (ExecutionPlan, error) {
 	var batch ExecutionPlan
 	if p.ChainID == nil || p.ChainID.Sign() <= 0 || p.ChainID.BitLen() > 256 {
 		return batch, errors.New("positive uint256 chain ID required")
@@ -235,7 +299,7 @@ func (p *Planner) PrepareExecution(ctx context.Context, strategies []Strategy) (
 func candidateFailures(failures map[string]error) error {
 	var joined []error
 	for name, err := range failures {
-		joined = append(joined, errors.Errorf("executor %s: %w", name, err))
+		joined = append(joined, &StrategyError{Name: name, Err: err})
 	}
 	return errors.Join(joined...)
 }

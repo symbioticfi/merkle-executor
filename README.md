@@ -26,10 +26,24 @@ Simulation is the default and needs no key. Send mode requires a finite positive
 `txManager.maxFeeGwei` and a private key supplied through `signer.keyEnv` (default
 `MERKLE_EXECUTOR_PRIVATE_KEY`). YAML contains environment variable names, never
 secret values. Set `chain.rpcUrl` to an HTTP(S) endpoint on the configured
-chain. Set referenced environment variables to nonempty values. Executor accounts and their common caller are
-validated at startup. `signer.address` defaults to that caller; set it to the
-keeper EOA when the caller is an AccessManager. The signing key must match this
+chain. Set referenced environment variables to nonempty values. Executor accounts are
+validated at startup. `signer.address` defaults to the caller that the listed
+executors share; set it to the keeper EOA when a caller is an AccessManager, when
+callers differ, or with `discovery`. The signing key must match this
 address, and forwarding requires an immediate grant for the selected function.
+
+`discovery` finds executors on the chain, beside or instead of the listed ones.
+It names three contracts: the executors' `factory`, the strategies' factory
+(`adapters`) and the `registry` that approves strategies. Every `interval` (one
+minute) the service reads them again, so that a new executor needs no restart. One
+runs when all of these hold: the factory made it, its account belongs to an
+approved strategy, the account lets it make each of its calls, every call is in
+the accepted list, and its caller is the signer or an AccessManager that admits the
+signer at once. The log names what is missing. The signer pays the gas of every
+executor that meets them.
+
+A listed executor that is switched off (without a caller) stays idle, and starts
+within the same interval once it is switched on.
 
 `strategies` is an ordered list of executor addresses. Accounts come from the
 contracts, and active permission artifacts come from `curator.url`. Duplicate
@@ -60,7 +74,9 @@ Each send starts with a low recent tip, at least 0.001 gwei; replacements raise 
 every 30 seconds until it is included.
 
 When configured, `/healthz`, `/readyz` and `/metrics` expose process health and
-keeper outcomes. Readiness reflects the latest iteration. `version` prints build
+keeper outcomes. Readiness reflects the latest iteration; an executor that fails
+on its own doesn't change it. After five failures in a row, while others work, it
+is tried again after one minute, then two, up to an hour. `version` prints build
 metadata. There are no offline checkpoint commands.
 
 RPC failures include the method and, for contract calls, target, four-byte
