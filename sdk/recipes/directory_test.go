@@ -45,6 +45,9 @@ type directoryChain struct {
 	managers   map[common.Address]chainManager
 	down       bool
 	forgetful  bool // A node without old blocks may answer with no events.
+	settled    uint64
+	fresh      int            // So many of the last executors are in newer blocks than the settled one.
+	huge       common.Address // An answer that holds its steps with others is refused as a whole.
 
 	largest, reads, logs int
 	grouped              map[common.Address]bool
@@ -105,6 +108,11 @@ func (c *directoryChain) FilterLogs(_ context.Context, query ethereum.FilterQuer
 
 func (c *directoryChain) BatchRead(ctx context.Context, requests []protocolio.ReadRequest) ([]protocolio.ReadResult, error) {
 	c.largest = max(c.largest, len(requests))
+	for _, request := range requests {
+		if request.Kind == protocolio.ReadLogs && len(requests) > 1 && request.Filter.Addresses[0] == c.huge {
+			return nil, errors.New("the answer is too large")
+		}
+	}
 	results := make([]protocolio.ReadResult, len(requests))
 	for i, request := range requests {
 		if request.Kind == protocolio.ReadLogs {
@@ -121,11 +129,14 @@ func (c *directoryChain) BatchRead(ctx context.Context, requests []protocolio.Re
 
 func (c *directoryChain) CallContract(_ context.Context, call ethereum.CallMsg, block *big.Int) ([]byte, error) {
 	c.reads++
-	if block == nil || block.Uint64() != c.head {
+	if block == nil || block.Uint64() != c.head && (block.Uint64() != c.settled || *call.To != factoryAddress && *call.To != adaptersAddress) {
 		c.t.Fatal("a reading isn't pinned to the head")
 	}
 	directory := strategydirectory.NewStrategyDirectory()
 	entities := map[common.Address][]common.Address{factoryAddress: c.order}
+	if block.Uint64() == c.settled {
+		entities[factoryAddress] = c.order[:len(c.order)-c.fresh]
+	}
 	for _, account := range c.accounts {
 		entities[adaptersAddress] = append(entities[adaptersAddress], c.strategies[account].adapter)
 	}
@@ -352,6 +363,52 @@ func TestDirectoryAsksAgainForStepsThatANodeForgot(t *testing.T) {
 	chain.forgetful = false
 	if one := discovered(t, directory, chain)[target]; one.State != Runs {
 		t.Fatal(one)
+	}
+}
+
+func TestDirectoryReadsTheOthersBesideAHugeProgram(t *testing.T) {
+	chain := newDirectoryChain(t)
+	chain.huge = common.HexToAddress("0x666")
+	var mine []common.Address
+	for i := range 9 {
+		mine = append(mine, common.BigToAddress(big.NewInt(int64(0xe1+i))))
+		chain.add(mine[i], nil)
+	}
+	chain.add(chain.huge, func(e *chainExecutor) { clear(e.granted) })
+	directory := directoryOf(nil)
+	found := discovered(t, directory, chain)
+	for _, target := range mine {
+		if found[target].State != Runs {
+			t.Fatal(found[target])
+		}
+	}
+	chain.logs = 0
+	if one := discovered(t, directory, chain)[chain.huge]; one.Reason != ReasonGrants || chain.logs != 0 {
+		t.Fatalf("read again: %d, %+v", chain.logs, one)
+	}
+}
+
+func TestDirectoryOnlyRemembersWhatIsSettled(t *testing.T) {
+	chain := newDirectoryChain(t)
+	mine, gone, later := common.HexToAddress("0xe1"), common.HexToAddress("0xe2"), common.HexToAddress("0xe3")
+	chain.add(mine, nil)
+	chain.add(gone, nil)
+	chain.settled, chain.fresh = 98, 1
+	directory := directoryOf(func(c *DirectoryConfig) { c.Confirmations = 2 })
+	if found := discovered(t, directory, chain); len(found) != 1 || found[mine].State != Runs {
+		t.Fatal(found)
+	}
+	// Its block was replaced by one with another in its place.
+	chain.executors[later], chain.order[1] = chain.executors[gone], later
+	delete(chain.executors, gone)
+	chain.fresh = 0
+	if found := discovered(t, directory, chain); len(found) != 2 || found[later].State != Runs {
+		t.Fatal(found)
+	}
+	// A chain that is younger than that has none yet.
+	chain.head, chain.settled = 1, 0
+	if found := discovered(t, directoryOf(func(c *DirectoryConfig) { c.Confirmations = 2 }), chain); len(found) != 0 {
+		t.Fatal(found)
 	}
 }
 

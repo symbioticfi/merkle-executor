@@ -48,6 +48,9 @@ type DirectoryConfig struct {
 	Registry  common.Address // Of the strategies that the protocol approved.
 	Listed    []common.Address
 	Sender    common.Address
+	// Confirmations is how many blocks old a contract is before it counts: what
+	// the factories made is remembered, and a newer block can still be replaced.
+	Confirmations uint64
 	// Trees returns the calls accepted for an account. Optional: without it, or
 	// when it fails, a missing call only shows when the executor is prepared.
 	Trees func(context.Context, Snapshot) (*Tree, error)
@@ -145,8 +148,12 @@ func (d *Directory) Discover(ctx context.Context, reader Reader) ([]Found, error
 }
 
 func (d *Directory) entities(ctx context.Context, reader Reader, header *types.Header, factory common.Address, known int) ([]common.Address, error) {
+	settled := new(big.Int).Sub(header.Number, new(big.Int).SetUint64(d.config.Confirmations))
+	if settled.Sign() <= 0 {
+		return nil, nil
+	}
 	directory := strategydirectory.NewStrategyDirectory()
-	raw, err := reader.CallContract(ctx, protocolio.ContractRead(factory, directory.PackTotalEntities(), nil, true).Call, header.Number)
+	raw, err := reader.CallContract(ctx, protocolio.ContractRead(factory, directory.PackTotalEntities(), nil, true).Call, settled)
 	if err != nil {
 		return nil, protocolio.Failure("count factory entities", err)
 	}
@@ -154,7 +161,7 @@ func (d *Directory) entities(ctx context.Context, reader Reader, header *types.H
 	if err != nil || !total.IsInt64() {
 		return nil, errors.New("invalid number of factory entities")
 	}
-	stage := directoryRead{ctx: ctx, reader: reader, block: header.Number}
+	stage := directoryRead{ctx: ctx, reader: reader, block: settled}
 	for i := int64(known); i < total.Int64(); i++ {
 		stage.add(factory, directory.PackEntity(big.NewInt(i)))
 	}
@@ -319,8 +326,8 @@ func (d *Directory) identify(ctx context.Context, reader Reader, header *types.H
 	return started, roots, nil
 }
 
-// readSteps asks for each executor alone, so that a stranger's huge program can't
-// spoil the answer for others. One that couldn't be read is asked for again.
+// readSteps asks for each executor's steps in a request of its own. One that
+// couldn't be read is asked for again.
 func (d *Directory) readSteps(ctx context.Context, reader Reader, found []Found, candidates []int) {
 	var requests []protocolio.ReadRequest
 	var missing []common.Address
@@ -336,18 +343,14 @@ func (d *Directory) readSteps(ctx context.Context, reader Reader, found []Found,
 		}})
 		missing = append(missing, found[i].Target)
 	}
-	logs, err := protocolio.ReadGroup(ctx, reader, requests...)
-	if err != nil {
-		return
-	}
-	for i, target := range missing {
-		known, read := d.executors[target], logs.At(i)
+	for i, read := range readApart(ctx, reader, requests) {
+		known := d.executors[missing[i]]
 		// A node without old blocks may answer with nothing instead of an error.
 		if read.Err != nil || len(read.Logs) == 0 {
 			continue
 		}
 		known.leaves = []common.Hash{}
-		recipe, err := recipeFromLogs(Snapshot{Executor: target, RecipeBlock: known.block, RecipeHash: known.hash}, read.Logs)
+		recipe, err := recipeFromLogs(Snapshot{Executor: missing[i], RecipeBlock: known.block, RecipeHash: known.hash}, read.Logs)
 		if err != nil {
 			continue
 		}
@@ -366,6 +369,28 @@ func (d *Directory) readSteps(ctx context.Context, reader Reader, found []Found,
 			}
 		}
 	}
+}
+
+// readApart reads all of them. Requests travel together, and strangers' huge
+// programs can make that one answer too large: then it asks for half of them at a
+// time, down to each alone.
+func readApart(ctx context.Context, reader Reader, requests []protocolio.ReadRequest) []protocolio.ReadResult {
+	results := make([]protocolio.ReadResult, 0, len(requests))
+	group, err := protocolio.ReadGroup(ctx, reader, requests...)
+	if err == nil {
+		for i := range requests {
+			results = append(results, group.At(i))
+		}
+		return results
+	}
+	if len(requests) == 1 || ctx.Err() != nil {
+		for range requests {
+			results = append(results, protocolio.ReadResult{Err: err})
+		}
+		return results
+	}
+	half := len(requests) / 2
+	return append(readApart(ctx, reader, requests[:half]), readApart(ctx, reader, requests[half:])...)
 }
 
 // letIn keeps the executors whose account lets them make each of their calls. The

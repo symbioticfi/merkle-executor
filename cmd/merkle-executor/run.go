@@ -147,7 +147,7 @@ func openEnvironment(ctx context.Context, path string, httpClient *http.Client) 
 	}
 	directory := recipes.NewDirectory(recipes.DirectoryConfig{
 		Executors: common.HexToAddress(cfg.Discovery.Factory), Adapters: common.HexToAddress(cfg.Discovery.Adapters), Registry: common.HexToAddress(cfg.Discovery.Registry),
-		Listed: targets, Sender: sender,
+		Listed: targets, Sender: sender, Confirmations: config.DefaultConfirmations,
 		Trees: func(ctx context.Context, snapshot recipes.Snapshot) (*recipes.Tree, error) {
 			raw, err := source.PermissionTree(ctx, chainID, snapshot)
 			if err != nil {
